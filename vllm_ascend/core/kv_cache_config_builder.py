@@ -57,6 +57,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     is_deepseek_v41_cache,
     make_cache_groups,
     place_deepseek_v41_cache,
+    select_encoder_only_transfer_groups,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -150,6 +151,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
             groups = make_cache_groups(group_cache_specs(kv_cache_spec))
+            if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+                select_encoder_only_transfer_groups(groups, vllm_config.model_config.hf_text_config.kv_source_layer_ids)
 
         if groups is None:
             grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
