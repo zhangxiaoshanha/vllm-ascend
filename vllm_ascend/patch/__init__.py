@@ -148,6 +148,7 @@
 #      wrapper)
 #   3. `vllm.v1.engine.core.EngineCore.post_step` (pp-mtp patch, invocation
 #      moved here from patch_pp_mtp.py)
+#   4. `vllm.v1.engine.core.EngineCore.preprocess_add_request` (zero-token P requests)
 #    Why:
 #       Previously patch_balance_schedule and patch_dyntra_lb_core
 #       each wrapped `EngineCoreProc.run_engine_core` independently, forming
@@ -160,12 +161,16 @@
 #       import. In `spawn` children, unpickling this wrapper imports this
 #       module, deterministically re-applying all engine-core-level patches
 #       before any `EngineCore` is instantiated.
+#       Validate dedicated V4.1 producer requests before scheduler admission.
+#       Ordinary generation requests delegate directly to upstream preprocessing.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend internal refactor of its own platform patches.
 #    Future Plan:
 #       Remove this patch once upstream exposes stable extension points for
 #       engine-core-level customization, or when the feature modules no longer
 #       need an entry-point hook.
+#       Remove the producer preprocessing wrapper when Core exposes equivalent
+#       cache-only request validation.
 #
 # ** 5b. File: platform/patch_metrics_level.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

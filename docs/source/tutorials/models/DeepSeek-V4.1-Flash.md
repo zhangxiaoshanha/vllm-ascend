@@ -1425,6 +1425,32 @@ that includes that change to get the optimization with the same serving flags.
       INFO:     Application startup complete.
       ```
 
+    #### 5.2.1.6 A3 cache-only prefill {: #a3-cache-only-prefill }
+
+    Use the vLLM `v0.34.0` release and the same W4A8 checkpoint on both roles.
+    Add `"dsv41_encoder_only_prefill": true` to both `--additional-config`
+    objects. Keep dedicated `kv_producer` and `kv_consumer` roles with direct
+    `MooncakeConnectorV2` pull. Enable `--swa-bounded-replay`,
+    `--enable-prefix-caching` and the hybrid KV cache manager on both roles.
+    Add `--cache-only-prefill` to `load_balance_proxy_server_example.py`.
+
+    For a first run with one A3 host per role, start both launchers with
+    `--dp-size 16 --dp-size-local 16 --tp-size 1 --pcp-size 1 --pp-size 1`.
+    Keep expert parallelism and Engram CPU offload with DP shared memory.
+    Start P with `--enforce-eager --no-async-scheduling`, DCP1, sequence
+    parallelism disabled, and omit the speculative configuration on P. Use
+    the same eager and synchronous settings on D for the initial check, omit
+    its speculative configuration and graph configuration, and remove
+    `recompute_scheduler_enable` so SWA replay stays enabled. Both roles can
+    start with `--block-size 128 --max-model-len 4096
+    --max-num-batched-tokens 1024 --max-num-seqs 2`. Include all 16 HTTP ports
+    per role in the proxy configuration.
+
+    Send a cold 513-token text prompt with `temperature=0` and `max_tokens=1`.
+    P should return zero completion tokens and advertise a 512-token KV prefix.
+    Check the Mooncake receive completion on D and compare its first token ID
+    with a direct D request for the same prompt.
+
 === "A2 series"
 
     This example uses two Atlas 800 A2 servers: one Prefill server and one

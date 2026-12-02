@@ -14,17 +14,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import vllm.v1.engine.core as _engine_core_mod
-from vllm.v1.engine.core import EngineCoreProc
+from __future__ import annotations
 
-from vllm_ascend.ascend_config import init_ascend_config
+from typing import TYPE_CHECKING
+
+import vllm.v1.engine.core as _engine_core_mod
+from vllm.exceptions import VLLMValidationError
+from vllm.v1.engine.core import EngineCore, EngineCoreProc
+
+from vllm_ascend.ascend_config import init_ascend_config, is_dsv41_encoder_only_prefill
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
 
+if TYPE_CHECKING:
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.request import Request
+
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
+_OriginalPreprocessAddRequest = EngineCore.preprocess_add_request
+
+
+def _preprocess_add_request(self: EngineCore, request: EngineCoreRequest) -> tuple[Request, int]:
+    if is_dsv41_encoder_only_prefill(self.vllm_config):
+        sampling_params = request.sampling_params
+        if sampling_params is None or request.pooling_params is not None:
+            raise VLLMValidationError("A V4.1 encoder-only producer requires a generation request.")
+        if request.mm_features or request.prompt_embeds is not None or request.resumable:
+            raise VLLMValidationError("A V4.1 encoder-only producer requires a non-resumable text prompt.")
+        if sampling_params.prompt_logprobs is not None or sampling_params.prompt_logprob_token_ids is not None:
+            raise VLLMValidationError("A V4.1 encoder-only producer does not support prompt logprobs.")
+
+        params = (sampling_params.extra_args or {}).get("kv_transfer_params")
+        if (
+            not isinstance(params, dict)
+            or params.get("do_remote_decode") is not True
+            or params.get("cache_only") is not True
+            or params.get("do_remote_prefill")
+            or params.get("do_virtual")
+        ):
+            raise VLLMValidationError("A V4.1 encoder-only producer requires a cache-only remote decode request.")
+    return _OriginalPreprocessAddRequest(self, request)
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -60,6 +92,7 @@ def _apply_patch() -> None:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
+    EngineCore.preprocess_add_request = _preprocess_add_request
 
 
 _apply_patch()

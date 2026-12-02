@@ -34,6 +34,7 @@ from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.ascend_config import uses_dsv41_encoder_only_handoff
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
@@ -86,6 +87,15 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         assert vllm_config.kv_transfer_config is not None
         assert vllm_config.kv_transfer_config.engine_id is not None
+        if uses_dsv41_encoder_only_handoff(vllm_config) and (
+            type(self) is not MooncakePullConnector
+            or vllm_config.kv_transfer_config.kv_connector != "MooncakeConnectorV2"
+            or _uses_memfabric(vllm_config.kv_transfer_config)
+            or not vllm_config.cache_config.swa_bounded_replay
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 cache-only handoff requires direct Mooncake V2 pull and SWA bounded replay."
+            )
 
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_cache_config = kv_cache_config
@@ -246,6 +256,8 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
 class MooncakePullConnector(MooncakeBaseConnector):
     """Pull-based Mooncake KV transfer connector."""
+
+    supports_dsv41_encoder_only_prefill = True
 
     def __init__(
         self,

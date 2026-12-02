@@ -35,9 +35,11 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 from vllm_ascend.ascend_config import (
     KVPPConfig,
     StairConfig,
+    dsv41_encoder_only_boundary_layer,
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    uses_dsv41_encoder_only_handoff,
     validate_expert_placement_path,
 )
 from vllm_ascend.device.hardware_profile import (
@@ -909,6 +911,7 @@ class NPUPlatform(Platform):
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _configure_dsv41_encoder_only_handoff(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1885,6 +1888,62 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
+
+
+def _configure_dsv41_encoder_only_handoff(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    if not uses_dsv41_encoder_only_handoff(vllm_config) or is_draft_config_context():
+        return
+
+    transfer = vllm_config.kv_transfer_config
+    if (
+        transfer is None
+        or transfer.kv_connector != "MooncakeConnectorV2"
+        or transfer.kv_role not in ("kv_producer", "kv_consumer")
+    ):
+        raise ValueError("V4.1 encoder-only handoff requires MooncakeConnectorV2 with a dedicated P or D role.")
+    scheduler = vllm_config.scheduler_config
+    if not vllm_config.cache_config.swa_bounded_replay or scheduler.disable_hybrid_kv_cache_manager:
+        raise ValueError("V4.1 encoder-only handoff requires SWA bounded replay and the hybrid KV cache manager.")
+
+    model = vllm_config.model_config
+    if model.architecture != "DeepseekV41ForCausalLM" or vllm_config.is_mm_encoder_only:
+        raise ValueError("Encoder-only prefill requires the DeepSeek V4.1 Flash text generation model.")
+    text_config = model.hf_text_config
+    dsv41_encoder_only_boundary_layer(text_config)
+    if getattr(text_config, "sliding_window", None) != 128:
+        raise ValueError("V4.1 encoder-only handoff requires a 128-token SWA window.")
+    if get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE):
+        raise ValueError("V4.1 encoder-only handoff requires the unpacked Main-KV and Indexer-K cache layout.")
+
+    parallel = vllm_config.parallel_config
+    if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1 or parallel.use_ubatching:
+        raise ValueError("V4.1 encoder-only handoff requires PP=PCP=1 and microbatching disabled.")
+    if transfer.kv_role == "kv_consumer":
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            draft_config = getattr(spec.draft_model_config, "hf_config", None)
+            draft_window = getattr(draft_config, "sliding_window", None)
+            if not spec.use_dspark() or draft_window is None or draft_window > text_config.sliding_window:
+                raise ValueError("V4.1 encoder-only handoff supports DSpark on D within the 128-token SWA window.")
+        return
+
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_sequence_parallel_moe
+        or ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1
+        or not model.enforce_eager
+        or scheduler.async_scheduling
+        or vllm_config.speculative_config is not None
+    ):
+        raise ValueError(
+            "V4.1 encoder-only P requires TP=DCP=1, eager and synchronous scheduling, with sequence parallelism, "
+            "fine-grained LM-head TP and speculative decoding disabled."
+        )
+    scheduler_cls = "vllm_ascend.core.dsv41_cache_only_scheduler.DeepseekV41CacheOnlyScheduler"
+    if scheduler.scheduler_cls not in (None, scheduler_cls):
+        raise ValueError("V4.1 encoder-only P requires the Ascend cache-only Scheduler.")
+    scheduler.scheduler_cls = scheduler_cls
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

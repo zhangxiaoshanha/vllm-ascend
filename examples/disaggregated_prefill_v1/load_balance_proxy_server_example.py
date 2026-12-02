@@ -137,7 +137,7 @@ from typing import Any, NamedTuple, cast
 
 import httpx
 import regex as re
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
@@ -820,6 +820,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
     parser.add_argument(
+        "--cache-only-prefill",
+        action="store_true",
+        help="Request zero-token prefill from dedicated DeepSeek V4.1 Flash producers.",
+    )
+    parser.add_argument(
         "--enable-prefill-affinity",
         action="store_true",
         help="Route conversations to stable prefill endpoints to reuse prefix cache; decode remains load balanced.",
@@ -964,7 +969,7 @@ def auth_headers(request_id: str) -> dict[str, str]:
     }
 
 
-def build_prefill_request(req_data: dict) -> dict:
+def build_prefill_request(req_data: dict, *, cache_only: bool = False) -> dict:
     payload = req_data.copy()
     payload["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -976,7 +981,16 @@ def build_prefill_request(req_data: dict) -> dict:
     }
     payload["stream"] = False
     payload["max_tokens"] = 1
-    payload["min_tokens"] = 1
+    if cache_only:
+        prompt = payload.get("prompt")
+        if payload.get("n") not in (None, 1) or (
+            isinstance(prompt, list) and any(not isinstance(token, int) for token in prompt)
+        ):
+            raise HTTPException(status_code=400, detail="Cache-only prefill requires one prompt and one completion.")
+        payload["kv_transfer_params"]["cache_only"] = True
+        payload.pop("min_tokens", None)
+    else:
+        payload["min_tokens"] = 1
     if "max_completion_tokens" in payload:
         payload["max_completion_tokens"] = 1
     payload.pop("stream_options", None)
@@ -990,8 +1004,10 @@ async def send_request_to_service(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    *,
+    cache_only: bool = False,
 ):
-    req_data = build_prefill_request(req_data)
+    req_data = build_prefill_request(req_data, cache_only=cache_only)
     headers = auth_headers(request_id)
     max_attempts = max(1, max_retries)
     for attempt in range(1, max_attempts + 1):
@@ -1118,13 +1134,20 @@ async def assign_instances(
             request_id,
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
+            cache_only=args.cache_only_prefill,
         )
+        response_json = response.json()
+        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if args.cache_only_prefill and (
+            not isinstance(kv_transfer_params, dict)
+            or kv_transfer_params.get("cache_only") is not True
+            or kv_transfer_params.get("do_remote_prefill") is not True
+        ):
+            raise HTTPException(status_code=502, detail="The prefiller did not return a cache-only KV handoff.")
     except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         raise
 
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
     if kv_transfer_params:
         req_data["kv_transfer_params"] = kv_transfer_params
     prefiller_cached_tokens = extract_cached_tokens(response_json)

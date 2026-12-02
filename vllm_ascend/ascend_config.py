@@ -65,6 +65,35 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+def uses_dsv41_encoder_only_handoff(vllm_config: VllmConfig) -> bool:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    enabled = additional_config.get("dsv41_encoder_only_prefill", False)
+    if isinstance(enabled, bool):
+        return enabled
+    return validate_additional_config_bool(enabled, "additional_config.dsv41_encoder_only_prefill")
+
+
+def is_dsv41_encoder_only_prefill(vllm_config: VllmConfig) -> bool:
+    if not uses_dsv41_encoder_only_handoff(vllm_config):
+        return False
+    transfer = vllm_config.kv_transfer_config
+    return transfer is not None and transfer.kv_role == "kv_producer"
+
+
+def dsv41_encoder_only_boundary_layer(config: Any) -> int:
+    kv_sources = getattr(config, "kv_source_layer_ids", ()) or ()
+    index_sources = getattr(config, "index_source_layer_ids", ()) or ()
+    cut = max(kv_sources, default=-1)
+    if (
+        getattr(config, "num_hidden_layers", None) != 40
+        or cut != 20
+        or not set(kv_sources).issubset(index_sources)
+        or cut in (getattr(config, "engram_layer_ids", ()) or ())
+    ):
+        raise ValueError("Encoder-only prefill requires the V4.1 Flash Main-KV/Indexer-K boundary at L20.")
+    return cut
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -682,6 +711,7 @@ class AscendConfig:
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
+    dsv41_encoder_only_prefill: bool = False
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
