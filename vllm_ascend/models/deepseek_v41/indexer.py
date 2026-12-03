@@ -8,6 +8,8 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -16,6 +18,7 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     make_folded_index_cache_spec,
     make_index_cache_spec,
@@ -38,6 +41,7 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
+_QSLI_METADATA_CACHE_KEY = "dsv41_qsli_metadata"
 
 
 class DeepseekV41Indexer(nn.Module):
@@ -62,6 +66,10 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self._reuse_qsli_metadata = (
+            get_current_hardware_profile().supports(HardwareCapability.DSV41_QSLI_METADATA_REUSE)
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -337,16 +345,11 @@ class DeepseekV41Indexer(nn.Module):
         if uses_candidate_filter:
             if candidate_block_length is None:
                 raise ValueError("A3 QSLI consumer requires source candidate lengths")
-            op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
-                quantized_query.shape[1],
-                key.shape[2],
-                quantized_query.shape[2],
-                topk,
-                2,
-                candidate_block_length=candidate_block_length,
-                batch_size=seqused_k.numel(),
-                max_seqlen_k=source_metadata.max_cache_seq_len,
-                **common,
+            op_metadata = self._build_qsli_metadata(
+                (quantized_query.shape[1], key.shape[2], quantized_query.shape[2], topk, 2),
+                candidate_block_length,
+                source_metadata,
+                common,
             )
         selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
             quantized_query,
@@ -375,3 +378,43 @@ class DeepseekV41Indexer(nn.Module):
             lengths_output=topk_lengths,
         )
         return selected, candidate_out if is_candidate_source else candidates
+
+    def _build_qsli_metadata(self, op_args, candidate_lengths, source_metadata, sequence_args):
+        args = dict(
+            candidate_block_length=candidate_lengths,
+            batch_size=source_metadata.cache_seq_lens.numel(),
+            max_seqlen_k=source_metadata.max_cache_seq_len,
+            **sequence_args,
+        )
+        cache = None
+        if (
+            self._reuse_qsli_metadata
+            and source_metadata.num_prefills == source_metadata.num_reqs > 0
+            and is_forward_context_available()
+        ):
+            context = get_forward_context()
+            if context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
+                cache = context.additional_kwargs.setdefault(_QSLI_METADATA_CACHE_KEY, {})
+        build = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata
+        if cache is None:
+            return build(*op_args, **args)
+
+        # The candidate source writes one model-owned buffer before the consumers
+        # run on the model stream. The consumers slice that buffer independently.
+        # Batch-level sequence tensors are shared across compatible cache groups.
+        cache_key = (
+            op_args,
+            candidate_lengths.data_ptr(),
+            candidate_lengths.shape,
+            candidate_lengths.stride(),
+            candidate_lengths.dtype,
+            candidate_lengths.device,
+            args["batch_size"],
+            args["max_seqlen_k"],
+            *sequence_args.values(),
+        )
+        metadata = cache.get(cache_key)
+        if metadata is None:
+            metadata = build(*op_args, **args)
+            cache[cache_key] = metadata
+        return metadata

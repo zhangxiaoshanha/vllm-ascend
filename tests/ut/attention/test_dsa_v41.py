@@ -7,11 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
+from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
 
 TOKENS, TOPK = 4, 512
 
@@ -360,6 +363,111 @@ def test_compressed_cache_writes_align_rope_and_slots_to_latent(monkeypatch, num
     impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
     impl._write_compressed_caches(attn, latent, cos, sin, metadata)
     assert calls == ["index", "rotary", "store"]
+
+
+@pytest.fixture
+def qsli_consumer(monkeypatch):
+    build_metadata = Mock(side_effect=lambda *args, **kwargs: kwargs["candidate_block_length"].clone())
+    score = Mock(return_value=(torch.zeros(TOKENS, 1, 2, dtype=torch.int32), None, None, None))
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "npu_quant_sparse_lightning_indexer_metadata", build_metadata, raising=False
+    )
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v3", score, raising=False)
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.indexer.prepare_indexer_indices", lambda indices, *args, **kwargs: indices
+    )
+
+    source_metadata = SimpleNamespace(
+        num_prefills=2,
+        num_reqs=2,
+        query_start_loc=torch.tensor([0, 1, TOKENS], dtype=torch.int32),
+        cache_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
+        cmp_residual=None,
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        qli_metadata=torch.empty(1, dtype=torch.int32),
+        max_query_len=TOKENS - 1,
+        max_cache_seq_len=8,
+    )
+    lengths = torch.arange(TOKENS + 1, dtype=torch.int32)[:, None]
+
+    def select(*, reuse=True, candidate_lengths=lengths, **metadata_overrides):
+        # Each consumer owns its indexer and block table. The batch sequence
+        # tensors and the candidate buffer are shared by the four consumers.
+        indexer = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+        torch.nn.Module.__init__(indexer)
+        indexer.packed_cache_ops = None
+        indexer._reuse_qsli_metadata = reuse
+        indexer.index_topk = 2
+        indexer.compress_ratio = 1
+        metadata = SimpleNamespace(**(vars(source_metadata) | metadata_overrides))
+        query = torch.empty(TOKENS, 2, 8)
+        scores, _ = indexer.select_projected(
+            query,
+            torch.ones(TOKENS, 2),
+            torch.arange(TOKENS),
+            (torch.empty(2, 8, 1, 8, dtype=torch.int8), torch.empty(2, 8, 1)),
+            metadata,
+            is_candidate_source=False,
+            uses_candidate_filter=True,
+            candidate_topk_blocks=2,
+            candidate_block_size=8,
+            candidates=torch.zeros(TOKENS, 1, 2, dtype=torch.int32),
+            candidate_lengths=candidate_lengths[:TOKENS],
+            quantized_query=torch.empty_like(query, dtype=torch.int8),
+            query_scale=torch.empty(TOKENS, 2),
+        )
+        assert scores.shape == (TOKENS, 2)
+        return score.call_args.kwargs["metadata"]
+
+    return select, lengths, build_metadata, score
+
+
+def test_a3_prefill_qsli_metadata_is_shared_only_within_forward(qsli_consumer):
+    select, lengths, build_metadata, score = qsli_consumer
+    with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
+        first = select()
+        for block_id in range(1, 4):
+            assert select(block_table=torch.full((2, 1), block_id, dtype=torch.int32)) is first
+        assert build_metadata.call_count == 1
+        assert score.call_count == 4
+        for block_id, call in enumerate(score.call_args_list):
+            assert torch.all(call.kwargs["block_table"] == block_id)
+
+    lengths.fill_(2)
+    with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
+        next_forward = select()
+    assert build_metadata.call_count == 2
+    assert next_forward is not first
+    torch.testing.assert_close(next_forward, lengths[:TOKENS])
+
+
+def test_a3_prefill_qsli_metadata_checks_candidate_and_sequence_inputs(qsli_consumer):
+    select, lengths, build_metadata, _ = qsli_consumer
+    with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
+        first = select()
+        assert select(candidate_lengths=lengths[1:]) is not first
+        assert select(cache_seq_lens=torch.tensor([5, 8], dtype=torch.int32)) is not first
+        assert select(max_query_len=TOKENS) is not first
+        assert select() is first
+    assert build_metadata.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "mode,num_prefills,reuse",
+    [
+        (CUDAGraphMode.FULL, 2, True),
+        (CUDAGraphMode.PIECEWISE, 2, True),
+        (CUDAGraphMode.NONE, 1, True),
+        (CUDAGraphMode.NONE, 0, True),
+        (CUDAGraphMode.NONE, 2, False),
+    ],
+)
+def test_qsli_metadata_falls_back_outside_supported_prefill(qsli_consumer, mode, num_prefills, reuse):
+    select, _, build_metadata, _ = qsli_consumer
+    context = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, cudagraph_runtime_mode=mode)
+    with override_forward_context(context):
+        assert select(num_prefills=num_prefills, reuse=reuse) is not select(num_prefills=num_prefills, reuse=reuse)
+    assert build_metadata.call_count == 2
 
 
 def test_a5_indexer_uses_prequantized_query(monkeypatch):
