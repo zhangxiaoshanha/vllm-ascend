@@ -9,6 +9,7 @@ Times exclude compilation and input allocation.
 
 import argparse
 import json
+import os
 import statistics
 from functools import partial
 
@@ -136,8 +137,8 @@ def benchmark_dsv41_fixed_prefill(topk_values):
                 compress_ratio=compress_ratio,
                 indices_output=candidate_output,
             )
-            expected = reference_indices(selected, positions, compress_ratio)
-            torch.testing.assert_close(candidate(selected), expected, rtol=0, atol=0)
+            expected = reference_indices(selected.cpu(), positions.cpu(), compress_ratio)
+            torch.testing.assert_close(candidate(selected).cpu(), expected, rtol=0, atol=0)
             benchmark(
                 "dsv41_a3_c2_handoff",
                 selected,
@@ -146,6 +147,7 @@ def benchmark_dsv41_fixed_prefill(topk_values):
                 measure=eager_latency_us,
                 prompt_tokens=prompt_tokens,
                 output_tokens=380,
+                local_rank=torch.npu.current_device(),
                 context_start=begin,
                 context_end=end,
                 tokens=end - begin,
@@ -162,9 +164,10 @@ def main():
         "--dsv41-fixed-prefill", action="store_true", help="Run the A3 C2 handoff on 43k prefill chunks."
     )
     args = parser.parse_args()
-    torch.npu.set_device(0)
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    torch.npu.set_device(local_rank)
     init_device_properties_triton()
-    torch.manual_seed(41)
+    torch.manual_seed(41 + local_rank)
     if args.dsv41_fixed_prefill:
         benchmark_dsv41_fixed_prefill(args.topk or [512])
         return

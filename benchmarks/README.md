@@ -1,5 +1,66 @@
 # vLLM Ascend Benchmarks
 
+## DeepSeek-V4.1-Flash W8A8 on A3 with 43,000 input and 380 output tokens
+
+Use the [two-node W8A8 PD setup](../tests/SIT/cases/models/configs/DeepSeek/DeepSeek-V4.1-Flash-W8A8-1M-PD.yaml) for the serving processes. Its P node uses DP4/TP4, 8192 scheduled tokens and fused MC2 mode 1. Its D node uses DP8/TP2. Enable `--enable-prompt-tokens-details` on P. For prefix experiments, use the PD proxy's `--enable-prefill-affinity` option. Reserve the instances for the experiment and warm up both deployments with separate requests before measuring.
+
+Freeze one raw text completion per UTF-8 file. The driver takes its first 43,000 model tokens and rejects short or duplicate inputs. Use representative rendered prompts for MoE routing. Keep the same fixture across revisions.
+
+```bash
+driver=benchmarks/dsv41_w8a8_pd.py
+python "$driver" prepare --model dsv41 --tokenizer-file "$CHECKPOINT/tokenizer.json" \
+  --output requests.json ./prompts/*.txt
+```
+
+This step can run on CPU. For a deployment with a custom tokenizer, supply `--tokenize-url http://P_HOST:31050/tokenize` in place of the tokenizer file. Use the primary served model alias for `--model`. The client uses `httpx`, `tokenizers` and `prometheus-client` from the vLLM environment.
+
+Record the deployed settings in `setup.json`. Fill in actual immutable versions. `launch_config` identifies the common resolved P/D configuration including parallelism, quantization options, DSpark, MC2, chunk budget and KV connector. Record the optimization under test in `--revision`. The driver checks the supplied manifests for compatibility. The operator trace identifies the selected kernel on each TP rank.
+
+```json
+{
+  "hardware": "A3",
+  "quantization": "W8A8",
+  "checkpoint": "<weight revision or digest>",
+  "tokenizer_revision": "<tokenizer revision or digest>",
+  "vllm_revision": "65ada0c40e18d1100deee9c3deb351326a309e82",
+  "cann": "<deployed CANN and OPP build>",
+  "torch_npu": "<deployed torch and torch_npu versions>",
+  "launch_config": "<common launch configuration digest or resolved settings>",
+  "prefill_dp": 4, "prefill_tp": 4, "prefill_npus": 16,
+  "decode_dp": 8, "decode_tp": 2
+}
+```
+
+For the **isolated Indexer comparison**, use clean Ascend `2852f2998` as the server baseline. Apply just the production change from `9b37a557d` on a second checkout of that same commit. Run the driver from this experimental branch against each server in turn.
+
+```bash
+git diff 9b37a557d^ 9b37a557d -- vllm_ascend/attention/dsa_v41.py > /tmp/dsv41-indexer.patch
+git -C "$CANDIDATE_CHECKOUT" apply --check /tmp/dsv41-indexer.patch
+git -C "$CANDIDATE_CHECKOUT" apply /tmp/dsv41-indexer.patch
+
+# Set PD_URL to the proxy root, and P0 through P3 to the four P /metrics URLs.
+common=(--fixture requests.json --setup setup.json --base-url "$PD_URL"
+        --prefill-metrics "$P0" "$P1" "$P2" "$P3" --cache cold --concurrency 1)
+python "$driver" run "${common[@]}" --revision 2852f2998 --output base.json
+# Restart the service with the isolated candidate build, then warm up as above.
+python "$driver" run "${common[@]}" --revision 2852f2998+indexer-9b37a557d --output candidate.json
+python "$driver" compare base.json candidate.json
+```
+
+Use non-overlapping P metrics endpoints covering every P rank. The driver checks completed P requests and computed KV tokens against the served requests. It runs a timed text stream and a separate greedy token-ID audit, checks server usage for every request and compares all 380 generated IDs. Any mismatch exits with an error. Output files are created once per run. Save each repeated A/B pair separately to measure run-to-run variation.
+
+Repeat with `--cache prefix` to prime 8192 tokens per prompt before each phase. Compare the observed P cache hits per request. Use `--concurrency 4` with at least four distinct prompts for a separate load point. TTFT measures client time to first nonempty text. TPOT uses the interval from first to last output-bearing frame divided by 379. P throughput uses computed P tokens per P NPU over the timed PD wall-clock window, which includes D and network time. The report also gives P mean prefill time from server histograms and retains client request IDs for trace correlation. The percentile estimates depend on the number of prompts.
+
+Use default `compare` mode for individual PRs against the same software base. For the total series against frozen Ascend `f3c51bcdf` with vLLM `c410543d9`, record the actual vLLM revision in each manifest and pass `compare --scope series`. The cumulative result includes the upstream revision change.
+
+Check the Indexer operation on each of four A3 devices with the checkpoint's actual `index_topk`. The microbenchmark emits per-device JSON for all six chunk positions and checks chronological indices against an independent CPU sort. This exercises the local postprocessing operation. For evidence of TP4 execution in the real model, collect a separate P trace on all four TP ranks and inspect the native QLI and sparse attention calls, the intervening length reduction and the scheduled row counts.
+
+```bash
+topk=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["index_topk"])' "$CHECKPOINT/config.json")
+torchrun --standalone --nproc-per-node=4 benchmarks/prepare_indexer_indices.py --dsv41-fixed-prefill --topk "$topk"
+python -m pytest -q benchmarks/tests/test_dsv41_w8a8_pd.py
+```
+
 ## Introduction
 
 This document outlines the benchmarking methodology for vllm-ascend, aimed at evaluating the performance under a variety of workloads. The primary goal is to help developers assess whether their pull requests improve or degrade vllm-ascend's performance.
