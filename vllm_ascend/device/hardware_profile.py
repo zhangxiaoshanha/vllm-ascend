@@ -106,6 +106,8 @@ class HardwareCapability(Enum):
     DSV41_PCP_COMPACT_SAMPLING = auto()
     # Reuse candidate-driven QSLI metadata in an eager DeepSeek-V4.1 prefill.
     DSV41_QSLI_METADATA_REUSE = auto()
+    # Reuse full-batch C1 cache writes in the DeepSeek-V4.1 replay cut layer.
+    DSV41_REPLAY_C1_CACHE_REUSE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
     # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
@@ -419,6 +421,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.DSV41_COMPACT_REPLAY_FINAL_NORM,
     HardwareCapability.DSV41_PCP_COMPACT_SAMPLING,
     HardwareCapability.DSV41_QSLI_METADATA_REUSE,
+    HardwareCapability.DSV41_REPLAY_C1_CACHE_REUSE,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
