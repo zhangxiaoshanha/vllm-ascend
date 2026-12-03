@@ -201,26 +201,30 @@ def _impl(role):
     return impl
 
 
-def _attn(selected):
+def _attn(selected, *, packed_cache=False, direct_output=True):
     shared = SimpleNamespace(
         topk_indices=torch.full((TOKENS, TOPK), 7, dtype=torch.int32),
         candidates=torch.full((TOKENS, 1, 8), 7, dtype=torch.int32),
         candidate_lengths=None,
-        topk_lengths=None,
+        topk_lengths=torch.full((TOKENS, 1), 7, dtype=torch.int32),
     )
 
     def select_projected(*args, indices_output, **kwargs):
-        if selected.shape[1] != 0:
+        if selected.shape[1] != 0 and direct_output:
             indices_output.copy_(selected)
             return indices_output, None
         return selected, None
 
-    indexer = SimpleNamespace(select_projected=select_projected)
-    return SimpleNamespace(shared_state=shared, indexer=indexer), shared
+    indexer = SimpleNamespace(select_projected=Mock(side_effect=select_projected))
+    attn = SimpleNamespace(shared_state=shared, indexer=indexer, packed_cache_ops=object() if packed_cache else None)
+    return attn, shared
 
 
-@pytest.mark.parametrize("empty_cache", [True, False])
-def test_index_selection_publishes_shared_output(monkeypatch, empty_cache):
+@pytest.mark.parametrize(
+    "empty_cache,packed_cache,direct_output",
+    [(True, False, False), (False, False, True), (False, False, False), (False, True, True), (False, True, False)],
+)
+def test_index_selection_publishes_shared_output(monkeypatch, empty_cache, packed_cache, direct_output):
     prefix = "model.layers.2.attn"
     monkeypatch.setattr(
         dsa_v41,
@@ -228,7 +232,16 @@ def test_index_selection_publishes_shared_output(monkeypatch, empty_cache):
         lambda: SimpleNamespace(no_compile_layers={prefix: SimpleNamespace(kv_cache=None)}),
     )
     selected = torch.full((TOKENS, 0 if empty_cache else TOPK), 3, dtype=torch.int32)
-    attn, shared = _attn(selected)
+    attn, shared = _attn(selected, packed_cache=packed_cache, direct_output=direct_output)
+    copy_calls = []
+    original_copy = torch.Tensor.copy_
+
+    def track_copy(destination, source, *args, **kwargs):
+        if destination.data_ptr() == shared.topk_indices.data_ptr():
+            copy_calls.append(source)
+        return original_copy(destination, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", track_copy)
     impl = _impl(
         SimpleNamespace(
             has_long_context=True,
@@ -254,6 +267,12 @@ def test_index_selection_publishes_shared_output(monkeypatch, empty_cache):
     assert shared.topk_indices.shape == (TOKENS, TOPK)
     assert torch.all(shared.topk_indices == (-1 if empty_cache else 3))
     assert out is not None and out.shape == (TOKENS, TOPK)
+    assert len(copy_calls) == int(not empty_cache)
+    supplied_lengths = attn.indexer.select_projected.call_args.kwargs["topk_lengths"]
+    if packed_cache:
+        torch.testing.assert_close(supplied_lengths, shared.topk_lengths)
+    else:
+        assert supplied_lengths is None
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
