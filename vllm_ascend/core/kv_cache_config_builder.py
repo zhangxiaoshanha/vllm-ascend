@@ -176,7 +176,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
+            groups = group_layer_configs(configs)
+            if getattr(vllm_config, "uses_dsv41_encoder_only_handoff", False) is True:
+                select_encoder_only_transfer_groups(groups, vllm_config.model_config.hf_text_config.kv_source_layer_ids)
+            return groups
 
         def default_groups(config, layouts):
             native = super(AscendKVCacheConfigBuilder, self).get_kv_cache_groups(

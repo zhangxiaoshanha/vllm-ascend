@@ -26,7 +26,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -411,7 +411,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             replay_group_ids = {
                 group_id
                 for group_id, group in enumerate(self.kv_cache_groups)
-                if group.kv_cache_spec.prefix_replay_tokens > 0
+                if any(getattr(spec, "prefix_replay_tokens", 0) > 0 for spec in get_group_layer_layouts(group).values())
             }
             if (
                 not self.cache_only_group_ids

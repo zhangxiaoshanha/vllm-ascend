@@ -225,12 +225,16 @@ def test_cache_only_handoff_profile_matches_the_v41_cache_layout(config, runtime
     if encoder_only_producer:
         cut = max(config.kv_source_layer_ids)
         specs = {name: spec for name, spec in specs.items() if int(name.split(".")[2]) <= cut}
-    groups = kv_cache_config_builder.AscendKVCacheConfigBuilder().get_kv_cache_groups(
-        runtime, specs, resolve_dcp_interleave=False
-    )
+    builder_inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs, resolve_dcp_interleave=False)
     layout = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=4)
     assert layout.transfer_group_ids == (0,)
-    assert {group.kv_cache_spec.prefix_replay_tokens for group in layout.kv_cache_groups} == {0, 128}
+    replay_windows = {
+        getattr(spec, "prefix_replay_tokens", 0)
+        for group in layout.kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    }
+    assert replay_windows == {0, 128}
     assert set(layout.kv_cache_groups[0].layer_names) == {
         f"model.layers.{layer}.self_attn.{cache}"
         for layer in config.kv_source_layer_ids

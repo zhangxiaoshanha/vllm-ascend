@@ -1255,6 +1255,7 @@ def test_engram_refresh_preserves_parent_slot_layout(pcp_size, rank, route, slot
     state._replay_groups = (2, torch.tensor([0], dtype=torch.int32))
     state._replay_start_np = np.array([0, 10, 0, 0, 0, 0, 0, 0], dtype=np.int32)
     state._replay_start = CpuGpuBuffer(16, dtype=torch.int32, device="cpu", pin_memory=False)
+    state._zero_replay_start = torch.zeros_like(state._replay_start.gpu)
     state._global_replay_start = CpuGpuBuffer(8, dtype=torch.int32, device="cpu", pin_memory=False)
     state.decoder_replay_state = None
     updated = global_slots.clone()

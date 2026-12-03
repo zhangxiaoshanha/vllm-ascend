@@ -19,11 +19,13 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     declared_kwarg,
+    is_prefix_cacheable,
 )
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -264,7 +266,9 @@ def make_cache_groups(grouped_specs):
     return [KVCacheGroupSpec(layer_names=list(s.kv_cache_specs), kv_cache_spec=s) for s in grouped_specs]
 
 
-def select_encoder_only_transfer_groups(groups: list[KVCacheGroupSpec], source_ids: Sequence[int]) -> None:
+def select_encoder_only_transfer_groups(
+    groups: Sequence["KVCacheGroupSpec | KVCacheGroup"], source_ids: Sequence[int]
+) -> None:
     """Advertise only the Main KV and Indexer K produced by the truncated model."""
     expected = {
         f".layers.{layer_id}.self_attn.{cache}"
@@ -280,7 +284,7 @@ def select_encoder_only_transfer_groups(groups: list[KVCacheGroupSpec], source_i
         if selected and (
             len(selected) != len(group.layer_names)
             or len(set(selected)) != len(selected)
-            or not group.kv_cache_spec.prefix_cacheable
+            or not is_prefix_cacheable(get_group_layout(group))
             or seen.intersection(selected)
         ):
             raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global KV groups.")
