@@ -282,7 +282,7 @@ def select_encoder_only_transfer_groups(
         if selected and (
             len(selected) != len(group.layer_names)
             or len(set(selected)) != len(selected)
-            or not getattr(group, "kv_cache_spec", group).prefix_cacheable
+            or not (group if hasattr(group, "prefix_cacheable") else group.kv_cache_spec).prefix_cacheable
             or seen.intersection(selected)
         ):
             raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global KV groups.")
