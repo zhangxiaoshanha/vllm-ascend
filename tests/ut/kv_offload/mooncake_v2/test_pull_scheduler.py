@@ -1993,7 +1993,7 @@ def test_invalid_lease_configuration_fails_before_starting_threads(monkeypatch, 
         MooncakeBaseConnectorScheduler, "__init__", lambda self, *args: setattr(self, "kv_transfer_config", config)
     )
     with pytest.raises(ValueError, match="kv_lease_duration"):
-        MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+        MooncakePullConnectorScheduler(MagicMock(additional_config={}), "engine", MagicMock())
 
 
 def test_heartbeat_batches_large_groups_and_reconnects_after_bad_ack(monkeypatch) -> None:
@@ -2211,7 +2211,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", create_receiver)
     heartbeat = MagicMock()
     monkeypatch.setattr(pull_scheduler, "MooncakeHeartbeatThread", heartbeat)
-    scheduler = MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+    scheduler = MooncakePullConnectorScheduler(MagicMock(additional_config={}), "engine", MagicMock())
     logger.debug.assert_called_once()
     message, *args = logger.debug.call_args.args
     assert message % tuple(args) == (
