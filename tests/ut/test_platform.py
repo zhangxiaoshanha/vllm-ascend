@@ -391,7 +391,8 @@ def test_dsv41_encoder_only_producer_accepts_tensor_parallelism(
     _configure_dsv41_encoder_only_handoff(config, ascend_config)
 
     assert (
-        config.scheduler_config.scheduler_cls == "vllm_ascend.core.dsv41_cache_only_scheduler.DeepseekV41CacheOnlyScheduler"
+        config.scheduler_config.scheduler_cls
+        == "vllm_ascend.core.dsv41_cache_only_scheduler.DeepseekV41CacheOnlyScheduler"
     )
 
 
