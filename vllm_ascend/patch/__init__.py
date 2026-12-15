@@ -165,6 +165,12 @@
 #       engine-core-level customization, or when the feature modules no longer
 #       need an entry-point hook.
 #
+# ** File: platform/patch_dsv41_cache_only.py **
+# Install an execute-only batch queue step on dedicated V4.1 cache-only producers
+# during EngineCore._initialize_kv_caches, before Core selects its step function.
+# Remove this patch when EngineCore supports direct execute_model results in the
+# generation batch queue.
+#
 # ** 5b. File: platform/patch_metrics_level.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCore.set_metrics_level`

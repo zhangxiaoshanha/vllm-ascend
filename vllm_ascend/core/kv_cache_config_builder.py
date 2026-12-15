@@ -64,6 +64,7 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    configure_encoder_only_transfer_groups,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_cache_specs,
@@ -147,6 +148,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
+        configure_encoder_only_transfer_groups(vllm_config, groups)
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups

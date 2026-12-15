@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import chain, zip_longest
 
@@ -29,6 +30,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.deepseek_v41.encoder_only_config import is_dsv41_encoder_only_p_enabled
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -288,6 +290,38 @@ def group_layer_configs(layer_configs):
 
 def make_cache_groups(grouped_specs):
     return [KVCacheGroupSpec(layer_names=list(s.kv_cache_specs), kv_cache_spec=s) for s in grouped_specs]
+
+
+def configure_encoder_only_transfer_groups(
+    vllm_config: VllmConfig, groups: Sequence["KVCacheGroupSpec | KVCacheGroup"]
+) -> None:
+    """Advertise only the Main KV and Indexer K produced by the truncated model."""
+    if not is_dsv41_encoder_only_p_enabled(vllm_config):
+        return
+
+    source_ids = vllm_config.model_config.hf_text_config.kv_source_layer_ids
+    expected = {
+        f".layers.{layer_id}.self_attn.{cache}"
+        for layer_id in source_ids
+        for cache in ("long_kv_cache", "indexer.k_cache")
+    }
+    if not expected:
+        raise ValueError("DeepSeek V4.1 cache-only handoff requires Main KV and Indexer K sources.")
+
+    seen: set[str] = set()
+    for group in groups:
+        selected = [suffix for name in group.layer_names for suffix in expected if name.endswith(suffix)]
+        if selected and (
+            len(selected) != len(group.layer_names)
+            or len(set(selected)) != len(selected)
+            or not getattr(group, "kv_cache_spec", group).prefix_cacheable
+            or seen.intersection(selected)
+        ):
+            raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global KV groups.")
+        group.enable_kv_transfer = bool(selected)
+        seen.update(selected)
+    if seen != expected:
+        raise ValueError(f"DeepSeek V4.1 cache-only handoff is missing KV layers: {sorted(expected - seen)}")
 
 
 def _specs_from_groups(groups):
