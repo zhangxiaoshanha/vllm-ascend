@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import ctypes
+import json
+from concurrent.futures import Future
+from queue import Queue
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import dsv41_encoder_only as mc
+from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool, Ticket
+
+
+def scheduler():
+    obj = object.__new__(mc.DeepseekV41EncoderOnlyPrefillScheduler)
+    obj._handoff_block_size = 64
+    obj.engine_id = "P"
+    obj._reqs_need_recv = {}
+    obj._reqs_need_send = {}
+    obj._reqs_in_batch = set()
+    return obj
+
+
+def test_short_hit_pressure_and_preemption_reuse():
+    producer = scheduler()
+    producer._exports = {}
+    producer._available = [0]
+    requests = [
+        NS(req_id=key, prompt_token_ids=[1] * length, num_computed_tokens=computed)
+        for key, length, computed in (("short", 256, 0), ("partial", 440, 257), ("first", 384, 256), ("other", 384, 0))
+    ]
+    output = NS(
+        scheduled_new_reqs=requests,
+        num_scheduled_tokens={req.req_id: 128 for req in requests},
+        finished_req_ids=set(),
+        preempted_req_ids=None,
+    )
+    first = producer.build_connector_meta(output).encoder_exports
+    assert set(first) == {"first"}
+    output.preempted_req_ids = {"first"}
+    output.scheduled_new_reqs = [requests[-1]]
+    second = producer.build_connector_meta(output).encoder_exports
+    assert set(second) == {"other"}
+    assert first["first"][0] == second["other"][0] and first["first"][1] != second["other"][1]
+
+
+def test_slot_lease_follows_delayed_ack():
+    p = scheduler()
+    p._exports = {}
+    p._available = [0]
+    new = NS(req_id="abc", prompt_token_ids=[1] * 384, num_computed_tokens=0)
+    output = NS(
+        scheduled_new_reqs=[new], num_scheduled_tokens={"abc": 300}, finished_req_ids=set(), preempted_req_ids=None
+    )
+    first = p.build_connector_meta(output).encoder_exports["abc"]
+    output.scheduled_new_reqs = []
+    output.num_scheduled_tokens["abc"] = 84
+    assert p.build_connector_meta(output).encoder_exports["abc"] == first
+    p._reqs_need_send["abc"] = 1
+    with patch.object(mc.MooncakePullConnectorScheduler, "request_finished", return_value=(True, handoff())):
+        delayed, params = p.request_finished(NS(request_id="abc", prompt_token_ids=new.prompt_token_ids), ())
+    ticket = Ticket.parse(params, new.prompt_token_ids)
+    assert delayed and ticket is not None and ticket.for_request("P", "abc") == Ticket(*first)
+    output.finished_req_ids.add("abc")
+    output.num_scheduled_tokens.clear()
+    p.build_connector_meta(output)
+    assert not p._available
+    p._sending_thread = Mock()
+    p._sending_thread.get_and_clear_finished_requests.return_value = {"abc"}
+    p.update_connector_output(NS(finished_recving=set(), finished_sending=None))
+    assert p._available == [0] and not p._exports
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        [],
+        [1, 0, "ab", 384],
+        [2, 0, "ab" * 16, 384],
+        [1, 0, "ab" * 16, 384, "old-version"],
+        [2, -1, "ab" * 16, 384, "bad"],
+        [2, True, "ab" * 16, 384, "bad"],
+        [2, 0, "zz" * 16, 384, "bad"],
+        [2, 0, "ab" * 16, 385, "bad"],
+        [2, 0, "00" * 16, 384, "bad"],
+        [2, 0, "ab" * 16, 384, None],
+    ],
+)
+def test_invalid_ticket_never_changes_existing_kv(invalid):
+    assert Ticket.parse({"encoder_ticket": invalid}, [1] * 384) is None
+
+
+def handoff():
+    return dict(
+        remote_num_cached_tokens=384,
+        remote_block_ids=([23],),
+        remote_host="producer",
+        remote_port=15,
+        remote_engine_id="P",
+        remote_request_id="abc",
+        remote_num_prompt_tokens=384,
+    )
+
+
+def incoming(ticket, external=384, **overrides):
+    d = scheduler()
+    params = handoff()
+    tokens = [1] * 384
+    params["encoder_ticket"] = ticket.encode(params, tokens)
+    params.update(overrides)
+    d._reqs_need_recv["req"] = (
+        NS(kv_transfer_params=params, prompt_token_ids=tokens, num_prompt_tokens=384),
+        ([3],),
+        ([3],),
+        external,
+    )
+    return d.build_connector_meta(None).requests["req"]
+
+
+@pytest.mark.parametrize(
+    "result",
+    ["ok", "misrouted", "stale", "error", "raise", "invalid_slot", "mismatch", "no_region", "kv_failure", "abort"],
+)
+def test_pull_joins_optional_read_and_keeps_kv_status(result):
+    p = EncoderPool(1, 64, torch.device("cpu"))
+    d = EncoderPool(1, 64, torch.device("cpu"))
+    ticket = Ticket(0, "09" * 16, 384)
+    p.capture(
+        ticket.for_request("P", "abc"),
+        256,
+        torch.ones_like(p.views["states"][0, :128]),
+        torch.ones_like(p.views["mix"][0, :128]),
+        (),
+        0,
+    )
+    if result == "stale":
+        ticket = Ticket(0, "08" * 16, 384)
+    if result == "invalid_slot":
+        ticket = Ticket(2, ticket.generation, 384)
+    req = incoming(ticket)
+    assert req.encoder_ticket == (ticket.slot, ticket.generation)
+    assert incoming(ticket, 0).encoder_ticket is None
+    if result == "misrouted":
+        req.remote_request_id = "another-request"
+    d.reserve("req", req)
+    assert not d.available
+    thread = object.__new__(mc.DeepseekV41EncoderOnlyPullRecvingThread)
+    thread.encoder_pool = d
+    thread.can_report_invalid_block_ids = False
+    thread.finished_requests = Queue()
+    thread.executor = Mock()
+    kv = Future()
+    extra = Future()
+    thread.executor.submit.return_value = extra
+    peer = NS(local_ip="producer", te_rpc_port=42, encoder_region=None if result == "no_region" else p.region)
+    pp = NS(block_size=128 if result == "mismatch" else 64, metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: peer})})
+    metadata = NS(pp_size=1, tp_size=1, pcp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
+
+    def read(session, local, remote, length):
+        assert session == "producer:42"
+        assert local == [d.storage.data_ptr()] and remote == [p.storage.data_ptr()]
+        assert length == [p.wire_bytes(384)]
+        assert length[0] < p.stride
+        if result == "raise":
+            raise RuntimeError("read failure")
+        ctypes.memmove(local[0], remote[0], length[0])
+        return -1 if result == "error" else 0
+
+    thread.engine = NS(batch_transfer_sync_read=read)
+    with patch.object(
+        mc.MooncakePullRecvingThread, "_submit_transfer_group", return_value=({kv: (0, 0, 0, {"req"})}, None)
+    ):
+        tasks, error = thread._submit_transfer_group("P", metadata, {"req": req})
+    thread._track_request("req", req, tasks, error)
+    if result == "kv_failure":
+        kv.set_exception(RuntimeError("KV failed"))
+    else:
+        kv.set_result(None)
+    if result == "abort":
+        d.cancel("req")
+        assert not d.available
+    if result not in ("no_region", "mismatch"):
+        assert thread.finished_requests.empty() and not d.ready
+        fn, *args = thread.executor.submit.call_args.args
+        fn(*args)
+        extra.set_result(None)
+    key, failed = thread.finished_requests.get_nowait()
+    assert failed == (result == "kv_failure")
+    d.complete(key, failed)
+    if result == "ok":
+        assert d.ready == {"req": (0, 384)} and d.views["states"][0, :128].eq(1).all()
+        d.cancel("req")
+    assert not d.ready and d.available == [0] and not d.pending
+
+
+def test_receive_completion_publishes_only_after_join_and_clears_on_abort():
+    worker = object.__new__(mc.DeepseekV41EncoderOnlyPullWorker)
+    pool = worker.encoder_pool = EncoderPool(1, 64, torch.device("cpu"))
+    worker.kv_transfer_config = NS(is_kv_consumer=True)
+    thread = worker._recving_thread = Mock()
+    req = incoming(Ticket(0, "ab" * 16, 384))
+    worker.start_load_kv(NS(requests={"ok": req}))
+    thread.add_requests.assert_called_once_with("P", {"ok": req})
+    assert req.encoder_target == 0 and not pool.ready
+    overflow = incoming(Ticket(1, "cd" * 16, 384))
+    worker.start_load_kv(NS(requests={"overflow": overflow}))
+    assert overflow.encoder_target is None and thread.add_requests.call_count == 2
+    req.encoder_received = True
+    thread.get_and_clear_finished_requests.return_value = NS(finished_recving={"ok", "overflow"}, failed_recving=set())
+    connector = object.__new__(mc.DeepseekV41EncoderOnlyPullConnector)
+    connector.connector_worker = worker
+    connector.get_transfer_results(set())
+    assert pool.ready == {"ok": (0, 384)}
+    connector.get_transfer_results({"ok"})
+    assert not pool.ready and pool.available == [0]
+
+
+def test_registration_preserves_original_kv_groups():
+    worker = object.__new__(mc.DeepseekV41EncoderOnlyPullWorker)
+    worker.encoder_pool = EncoderPool(2, 128, torch.device("cpu"))
+    addr, stride, count = worker.encoder_pool.region
+    with patch.object(mc.MooncakePullConnectorWorker, "_register_transfer_buffers") as register:
+        worker._register_transfer_buffers([45], [10])
+        register.assert_called_once_with([45, addr], [10, stride * count])
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("remote_engine_id", "another-engine"),
+        ("remote_request_id", "another-request"),
+        ("remote_block_ids", ([24],)),
+        ("remote_num_cached_tokens", 320),
+    ],
+)
+def test_same_length_mismatched_ticket_is_not_used(key, value):
+    ticket = Ticket(0, "12" * 16, 384)
+    req = incoming(ticket, **{key: value})
+    assert req.encoder_ticket is None and req.num_external_tokens == 384
+    params = handoff()
+    params["encoder_ticket"] = ticket.encode(params, [1] * 384)
+    assert Ticket.parse(params, [1] * 383 + [2]) is None
+
+
+def test_registration_counts_extra_region():
+    from vllm_ascend.distributed.kv_transfer.utils.utils import MAX_HCCL_REGISTER_REGIONS
+
+    worker = object.__new__(mc.DeepseekV41EncoderOnlyPullWorker)
+    worker.encoder_pool = EncoderPool(1, 64, torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="exceeds HCCL"):
+        worker._register_transfer_buffers([100] * MAX_HCCL_REGISTER_REGIONS, [1024] * MAX_HCCL_REGISTER_REGIONS)
+
+
+@pytest.mark.parametrize("block,rows", [(64, 184), (128, 248)])
+def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows):
+    from tests.ut.models.test_deepseek_v41_encoder_handoff import batch_for
+    from vllm_ascend.models.deepseek_v41.encoder_stage import make_step, select_slots
+
+    length = 43000
+    tokens = [1] * length
+    start = length - rows
+    p, d = scheduler(), scheduler()
+    p._handoff_block_size = d._handoff_block_size = block
+    p._available, p._exports = [0], {}
+    p._transfer_group_ids = {0}
+    p.group_unique_specs = [[NS(dcp_sharded=False)], [NS(dcp_sharded=False)]]
+    p.group_block_size = [block, block]
+    p._sending_thread, p._heartbeat_thread = Mock(), None
+    p.side_channel_host, p.side_channel_port, p._kv_lease_duration = "p", 42, 30
+    producer = EncoderPool(1, block, torch.device("cpu"))
+    consumer = EncoderPool(1, block, torch.device("cpu"))
+    output = NS(
+        scheduled_new_reqs=[NS(req_id="abc", prompt_token_ids=tokens, num_computed_tokens=start)],
+        num_scheduled_tokens={"abc": rows},
+        finished_req_ids=set(),
+        preempted_req_ids=None,
+    )
+    exports = p.build_connector_meta(output).encoder_exports
+    hidden = torch.arange(rows, dtype=torch.bfloat16)[:, None, None].expand(rows, 4, 5120)
+    mix = torch.ones_like(producer.views["mix"][0, :rows])
+    producer.capture_batch(
+        exports,
+        NS(req_ids=["abc"], num_reqs=1, num_computed_prefill_tokens_np=[start], query_start_loc_np=[0, rows]),
+        (),
+        hidden,
+        mix,
+    )
+    prompt = NS(
+        request_id="abc",
+        kv_transfer_params={"do_remote_decode": True},
+        status=mc.RequestStatus.FINISHED_STOPPED,
+        num_computed_tokens=length,
+        num_prompt_tokens=length,
+        prompt_token_ids=tokens,
+        output_token_ids=[],
+    )
+    blocks = list(range(1, length // block + 2))
+    delayed, payload = p.request_finished(prompt, (blocks, [33, 34]))
+    assert delayed and not p._available
+    params = json.loads(json.dumps(payload))
+    assert params["remote_block_ids"] == [blocks[:-1], []]
+    new = NS(kv_transfer_params=params, prompt_token_ids=tokens, num_prompt_tokens=length)
+    external, async_load = d.get_num_new_matched_tokens(new, 0)
+    assert async_load and external == start + 128
+    d._reqs_need_recv["new"] = (new, ([3], []), ([3], []), external)
+    req = d.build_connector_meta(None).requests["new"]
+    consumer.reserve("new", req)
+
+    def read(session, local, remote, sizes):
+        assert sizes == [producer.wire_bytes(length)]
+        ctypes.memmove(local[0], remote[0], sizes[0])
+        return 0
+
+    thread = object.__new__(mc.DeepseekV41EncoderOnlyPullRecvingThread)
+    thread.encoder_pool = consumer
+    thread.engine = NS(batch_transfer_sync_read=read)
+    thread._read_encoder(NS(encoder_region=producer.region, local_ip="p", te_rpc_port=42), req)
+    consumer.complete("new", False)
+    batch, replay = batch_for(length, block)
+    selected = select_slots(batch, consumer, replay, [False] * 4)
+    assert selected == {1: 0}
+    step = make_step(batch, selected, consumer, None, 1)
+    out = hidden.new_empty(batch.num_tokens_after_padding, *hidden.shape[1:])
+    mix_out = mix.new_empty(batch.num_tokens_after_padding, *mix.shape[1:])
+    step.merge(torch.full_like(out[:5], -1), torch.zeros_like(mix_out[:5]), out, mix_out)
+    assert torch.equal(out[1 : 1 + rows], hidden) and torch.equal(mix_out[1 : 1 + rows], mix)
+    assert out[step.early].eq(-1).all() and out[batch.num_tokens :].eq(0).all()

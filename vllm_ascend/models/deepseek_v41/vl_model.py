@@ -300,6 +300,10 @@ class AscendDeepseekV41ForCausalLM(
         )
 
     @property
+    def encoder_stage(self):
+        return self.language_model.encoder_stage
+
+    @property
     def decoder_replay_layers(self):
         return self.language_model.decoder_replay_layers
 

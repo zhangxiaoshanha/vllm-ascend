@@ -197,3 +197,63 @@ def test_cache_only_layer_returns_the_tensor_sent_to_kv_writer(monkeypatch, use_
     layer.hc_pre.assert_called_once_with(hidden, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, pre_mix)
     layer.input_layernorm.assert_called_once_with(mixed)
     layer.self_attn.write_kv.assert_called_once_with(result)
+
+
+@pytest.mark.parametrize("aux_layers", [(37, 38, 39), (0, 37, 38, 39)])
+def test_local_l19_roundtrip_matches_full_forward_and_aux(encoder_only_model, monkeypatch, aux_layers):
+    from vllm_ascend.models.deepseek_v41 import encoder_stage as stage
+    from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool
+
+    normal, producer, consumer = (
+        encoder_only_model(encoder_only=False),
+        encoder_only_model(),
+        encoder_only_model(encoder_only=False),
+    )
+    pool = EncoderPool(1, 64, torch.device("cpu"))
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=2))
+    for f in (normal, producer, consumer):
+        f.model.model.hc_mult = 4
+        f.model.model.aux_hidden_state_layers = aux_layers
+    p = producer.model.model.encoder_stage = stage.EncoderStage(producer.model.model, config)
+    d = consumer.model.model.encoder_stage = stage.EncoderStage(consumer.model.model, config)
+    consumer.model.model.encoder_stage_name = "stage"
+    from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+
+    wrapper = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
+    nn.Module.__init__(wrapper)
+    wrapper.language_model = consumer.model
+    assert wrapper.encoder_stage is d
+    exports = {"p": (0, "cd" * 16, 440)}
+    connector = SimpleNamespace(_get_connector_metadata=lambda: SimpleNamespace(encoder_exports=exports))
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: connector)
+    context = SimpleNamespace(no_compile_layers={"stage": d}, all_moe_layers=None)
+    monkeypatch.setattr(stage, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.ops.vllm, "dsv41_encoder_stage", stage.encoder_stage)
+    batch = SimpleNamespace(
+        req_ids=["p"],
+        num_reqs=1,
+        query_start_loc_np=[0, 184],
+        num_computed_prefill_tokens_np=[256],
+        positions=torch.arange(256, 440),
+    )
+    kwargs = dict(
+        input_ids=torch.arange(184),
+        positions=batch.positions,
+        inputs_embeds=torch.randn(184, 5120, dtype=torch.bfloat16),
+        engram_lookups={},
+        engram_mask=torch.empty(0, dtype=torch.bool),
+    )
+    expected, expected_aux = normal.model(**kwargs)
+    p.export = pool, batch, ()
+    producer.model(**kwargs)
+    d.step = stage.make_step(batch, {0: 0}, pool, None, 1)
+    actual, aux = consumer.model(**kwargs)
+    assert producer.calls == [*range(20), "write_kv"]
+    assert consumer.calls == [20, "write_kv", *range(21, 40)]
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(aux, expected_aux)
+    d.finish()
+    consumer.calls.clear()
+    again, _ = consumer.model(**kwargs)
+    assert consumer.calls[:20] == list(range(20))
+    torch.testing.assert_close(again, expected)

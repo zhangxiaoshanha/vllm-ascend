@@ -1043,7 +1043,7 @@ def test_dummy_sampler_runs_only_for_states_that_use_sampling(monkeypatch, cache
     logits = torch.empty(1, 1)
     runner.model.compute_logits = Mock(return_value=logits)
     input_batch = object()
-    monkeypatch.setattr(InputBatch, "make_dummy", Mock(return_value=input_batch))
+    monkeypatch.setattr(vllm_model_runner.InputBatch, "make_dummy", Mock(return_value=input_batch))
     monkeypatch.setattr(vllm_model_runner.current_platform, "is_cpu", lambda: True)
     hidden_states = torch.empty(1, 1)
 

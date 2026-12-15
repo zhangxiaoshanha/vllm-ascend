@@ -435,6 +435,30 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     torch.testing.assert_close(backing, expected)
 
 
+@pytest.mark.parametrize("block", [64, 128])
+def test_encoder_transfer_binds_mrv2_unpacked_views(runtime, monkeypatch, block):
+    from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool
+    from vllm_ascend.worker.v2 import attn_utils
+
+    runtime.cache_config.block_size = block
+    runtime.cache_config.swa_bounded_replay = True
+    runtime.model_config.hf_text_config.head_dim = 512
+    runtime.model_config.hf_text_config.index_head_dim = 128
+    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
+    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    specs = attn_utils._get_layer_kv_cache_specs(planned)
+    layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in specs.items()}
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    caches = attn_utils.allocate_kv_cache_main(
+        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
+    )
+    pool = EncoderPool(1, block, torch.device("cpu"))
+    pool.bind(planned.kv_cache_groups, caches)
+    assert len(pool.planes) == 20 + 3 * 4
+
+
 def test_production_layout_matches_design(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)
@@ -1877,3 +1901,73 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize("block,length", [(64, 43000), (64, 43008), (64, 43009), (128, 43000), (128, 43135)])
+def test_handoff_preserves_replay_floor_and_mc2_mask(runtime, block, length, monkeypatch):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from tests.ut.models.test_deepseek_v41_encoder_handoff import batch_for, make_stage
+    from vllm_ascend.ops.fused_moe import prepare_finalize as pf
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    cfg = runtime.model_config.hf_text_config
+    cfg.sliding_window = 128
+    runtime.cache_config.block_size = block
+    spec = AscendSlidingWindowMLASpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+        cache_dtype_str="bfloat16",
+        model_version="deepseek_v41",
+    )
+    builder = AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu"))
+    batch, old = batch_for(length, block)
+    req = SimpleNamespace()
+    end = length - length % block
+    assert Scheduler._mark_prefix_replay(SimpleNamespace(prefix_replay_tokens=128), req, end, False) == 128
+    assert old[1] == req.replay_start
+    width = batch.num_tokens_after_padding
+    runner = SimpleNamespace(input_buffers=SimpleNamespace(is_padding=torch.empty(width, dtype=torch.bool)))
+    mask = batch.is_padding = NPUModelRunner.prepare_padding_mask(runner, batch.num_tokens, width)
+    adapter, pool = make_stage(monkeypatch, block=block)
+    pool.ready["new"] = (0, length)
+    slots = torch.arange(width).expand(2, -1).clone()
+    slots[0, 1:129] = -1
+    before = slots.clone()
+    original_tokens = batch.num_tokens
+    assert adapter.prepare(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None, old) is None
+    assert adapter.step.slots == {1: 0}
+    assert torch.equal(slots, before) and batch.num_tokens == original_tokens
+    assert old[1] == req.replay_start
+
+    def lens(q, start):
+        common = _replay_common([int(start)], query_lens=[int(q)], seq_lens=[length])
+        common.block_table_tensor = torch.arange((length + block - 1) // block, dtype=torch.int32).view(1, -1)
+        return _built_lens(builder.build(0, common))[-128:]
+
+    # Keep the entire L20 attention history, including queries before the
+    # retained tail. Match every right-aligned count against the reference.
+    actual = lens(batch.num_scheduled_tokens[1], old[1])
+    assert actual == [min(128, 1 + length % block + i) for i in range(128)]
+    assert adapter.step.offsets[2] - adapter.step.offsets[1] == length - req.replay_start
+    context = SimpleNamespace(is_padding=mask, additional_kwargs={})
+    monkeypatch.setattr(pf, "vllm_envs", SimpleNamespace(VLLM_MOE_SKIP_PADDING=True))
+    monkeypatch.setattr(pf, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(pf, "get_forward_context", lambda: context)
+    monkeypatch.setattr(pf, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(
+        pf,
+        "_EXTRA_CTX",
+        SimpleNamespace(in_profile_run=False, padded_num_tokens=width, moe_comm_type=pf.MoECommType.MC2),
+    )
+    owner = SimpleNamespace(
+        moe_config=SimpleNamespace(pcp_size=1), replace_allreduce=False, num_tokens=width, tp_size=1
+    )
+    active = pf.PrepareAndFinalizeWithMC2._mask_runner_padding(owner, torch.ones(width, dtype=torch.bool))
+    assert int(active.sum()) == original_tokens
+    assert torch.equal(active, ~mask)
+    adapter.finish()

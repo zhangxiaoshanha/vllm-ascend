@@ -97,11 +97,13 @@ def test_cache_only_platform_selects_scheduler_for_enabled_producer(
 
 @pytest.mark.parametrize(
     ("dspark", "context_only", "accepted"),
-    [(True, True, True), (True, False, False), (False, True, False)],
+    [(True, True, True), (True, False, False), (False, True, False), (True, None, False)],
 )
 def test_cache_only_producer_requires_context_only_dspark(monkeypatch, dspark, context_only, accepted):
     config = make_vllm_config()
-    spec = SimpleNamespace(use_dspark=lambda: dspark, prefill_context_kv_only=context_only)
+    spec = SimpleNamespace(use_dspark=lambda: dspark)
+    if context_only is not None:
+        spec.prefill_context_kv_only = context_only
     config.speculative_config = spec
     monkeypatch.setattr(
         encoder_only_config, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
@@ -262,3 +264,48 @@ def test_decode_replay_preserves_the_coordinated_prefill_step(monkeypatch, throt
 
     monkeypatch.setattr(AsyncScheduler, "schedule", schedule)
     assert scheduler.schedule(throttle_prefills) is output
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("block", [64, 128])
+def test_l19_handoff_retains_async_and_bounded_replay(role, block, monkeypatch):
+    import torch
+
+    cfg = make_vllm_config(role)
+    cfg.additional_config["encoder_handoff_slots"] = 4
+    cfg.scheduler_config.async_scheduling = True
+    cfg.model_config.dtype = torch.bfloat16
+    text = cfg.model_config.hf_text_config
+    text.compress_ratios = [0, 0] + [2] * 18 + [1] * 20
+    text.candidate_source_layer_id = 20
+    text.hc_mult, text.hidden_size, text.head_dim, text.index_head_dim = 4, 5120, 512, 128
+    cfg.cache_config.block_size = block
+    cfg.cache_config.cache_dtype = "auto"
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.lora_config = None
+    ascend = SimpleNamespace(
+        encoder_handoff_slots=4, finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=1)
+    )
+    monkeypatch.setattr(
+        encoder_only_config, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
+    )
+    if role == "kv_consumer":
+        draft = SimpleNamespace(
+            sliding_window=128, layer_types=["sliding_attention"], dspark_target_layer_ids=[0, 37, 38, 39]
+        )
+        cfg.speculative_config = SimpleNamespace(
+            use_dspark=lambda: True, draft_model_config=SimpleNamespace(hf_config=draft)
+        )
+    encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+    assert cfg.scheduler_config.async_scheduling and cfg.cache_config.swa_bounded_replay
+    cfg.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="prefix caching"):
+        encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+    cfg.cache_config.enable_prefix_caching = True
+    if role == "kv_consumer":
+        draft.dspark_target_layer_ids = [1, 38]
+        with pytest.raises(ValueError, match="auxiliary"):
+            encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+    cfg.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="encoder_handoff_slots"):
+        encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)

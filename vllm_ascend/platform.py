@@ -1855,6 +1855,8 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        if additional_config.get("encoder_handoff_slots", 0):
+            compilation_config.splitting_ops.append("vllm::dsv41_encoder_stage")
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.

@@ -203,6 +203,17 @@ def _distributed_replay_worker(rank, init_method):
                 gathered = pcp.all_gather(torch.cat(dp_outputs))
                 assert gathered.numel() == width * DP_SIZE * PCP_SIZE
                 dist.monitored_barrier(timeout=timedelta(seconds=30))
+        # Reuse the same four Gloo workers as a single DP group without PCP.
+        from vllm_ascend.models.deepseek_v41 import encoder_stage
+
+        with pytest.MonkeyPatch.context() as patch:
+            world = SimpleNamespace(cpu_group=dist.group.WORLD, rank_in_group=rank)
+            patch.setattr(encoder_stage, "get_dp_group", lambda: world)
+            patch.setattr(encoder_stage, "should_skip_dp_coordination", lambda: False)
+            for owner in (None, 0, 3, None):
+                active, counts = encoder_stage.coordinate_width(dist.get_world_size(), rank == owner, rank + 1)
+                assert active == (owner is not None)
+                assert counts.tolist() == [1, 2, 3, 4]
     finally:
         dist.destroy_process_group()
 

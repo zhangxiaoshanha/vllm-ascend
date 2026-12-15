@@ -1476,6 +1476,32 @@ that includes that change to get the optimization with the same serving flags.
     Mooncake receive and compare its first token ID with a separate D request
     that computes the same prompt locally.
 
+    **Optional encoder handoff**
+
+    To reuse P's L19 outputs on D, merge `"encoder_handoff_slots": 16` into
+    both additional configurations. The default of zero keeps the original
+    bounded replay path. Use the same model and block size (64 or 128) on both
+    roles, with TP1, DCP1, BF16 activations, and the unpacked KV layout.
+    Disable sequence parallelism, LoRA and microbatching. A TP4 producer
+    must leave this option at zero. P can still use asynchronous scheduling.
+
+    Keep all fields of `kv_transfer_params`, including `encoder_ticket`,
+    when forwarding to D. P exports the final 128 rows of L0–L19 SWA,
+    the partial compressed cache and compressor state, and the L19 outputs
+    for the entire replay interval. With 43,000 prompt tokens this interval
+    contains 184 rows for block size 64 or 248 for block size 128. D restores
+    the original row order before L20, which retains the usual replay and
+    sampling layout. Later decoder layers rebuild their own SWA.
+
+    Sixteen slots reserve about 163 MiB per worker at block size 64 or
+    205 MiB at block size 128, including alignment headroom. Start with
+    the cold prompt above and check the D debug log for `Flash resumed`.
+    Compare greedy token IDs against a run with zero slots. Repeat with
+    a warm prefix and a mixed decode batch. If slots are exhausted, the
+    ticket is absent or stale, the optional read fails, or the replay
+    interval spans multiple D steps, D keeps the original replay path.
+    A failed global KV read still follows the connector's normal error handling.
+
 === "A2 series"
 
     This example uses two Atlas 800I A2 servers: one Prefill server and one

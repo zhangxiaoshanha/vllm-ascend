@@ -931,6 +931,17 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
+        # The connector is initialized after profiling. Reserve its physical
+        # backing before converting both explicit and auto budgets to KV pages.
+        slots = (getattr(self.vllm_config, "additional_config", None) or {}).get("encoder_handoff_slots", 0)
+        if isinstance(slots, int) and slots > 0:
+            from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool
+
+            reserved = EncoderPool.reserved_bytes(slots, self.vllm_config.cache_config.block_size)
+            if reserved >= available_memory:
+                raise ValueError(f"Encoder handoff needs {reserved} bytes, KV budget is {available_memory} bytes.")
+            available_memory -= reserved
+            logger.info("Reserved %d bytes for encoder handoff before KV planning.", reserved)
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.

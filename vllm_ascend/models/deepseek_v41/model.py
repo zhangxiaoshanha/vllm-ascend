@@ -1451,6 +1451,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     _engram_use_packed_wkv: bool = False
     _engram_overlap_explicit: bool = False
     _encoder_only_prefill = False
+    encoder_stage = None
+    encoder_stage_name: str | None = None
 
     @close_engram_on_init_failure(("_engram_remote_reader",), ("engram_offload_pool",))
     def __init__(self, *, vllm_config, prefix=""):
@@ -1748,6 +1750,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # ForwardContext, following the same pattern as Ascend DSA ops.
                 static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
 
+            if (getattr(vllm_config, "additional_config", None) or {}).get("encoder_handoff_slots", 0):
+                from .encoder_stage import EncoderStage
+
+                self.encoder_stage = EncoderStage(self, vllm_config)
+                if not self._encoder_only_prefill:
+                    self.encoder_stage_name = f"{prefix}.encoder_stage" if prefix else "encoder_stage"
+                    context = vllm_config.compilation_config.static_forward_context
+                    if self.encoder_stage_name in context:
+                        raise ValueError(f"Duplicate encoder stage name: {self.encoder_stage_name}")
+                    context[self.encoder_stage_name] = self.encoder_stage
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
 
@@ -1817,10 +1829,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         max_rows = max_padded_tokens * parallel.data_parallel_size * parallel.prefill_context_parallel_size
         # The decoder replay tail may compact tokens and change cross-DP row
         # counts. Each segment therefore needs its own producer and storage.
-        for start, end in (
-            (self.start_layer, self.decoder_replay_start),
-            (self.decoder_replay_start, self.end_layer),
-        ):
+        boundaries = [self.start_layer, self.decoder_replay_start, self.end_layer]
+        if self.encoder_stage_name and self.decoder_replay_start > DSV41_ENCODER_ONLY_BOUNDARY_LAYER:
+            boundaries.insert(1, DSV41_ENCODER_ONLY_BOUNDARY_LAYER)
+        for start, end in zip(boundaries, boundaries[1:]):
             buffer = None
             for layer in self.layers[start:end]:
                 if layer.mlp is None:
@@ -2520,7 +2532,37 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         fusion_end = layer_end if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
         aux_layers = () if encoder_only_prefill else self.aux_hidden_state_layers
-        for layer in islice(self.layers, self.start_layer, layer_end):
+        start = self.start_layer
+        if self.encoder_stage_name is not None:
+            if 0 in aux_layers:
+                aux_hidden_states.append(hidden_states.mean(dim=1))
+            if engram_mask_ready_event is not None:
+                AscendParallelEngramEmbedding.wait_lookup(engram_mask_ready_event, external=engram_graph_events)
+            if engram_pending is not None:
+                for event in engram_pending.values():
+                    AscendParallelEngramEmbedding.wait_lookup(event, external=engram_graph_events)
+            early_lookups = []
+            for layer_id in self.local_engram_layer_ids:
+                if layer_id in lookups:
+                    lookup = lookups[layer_id]
+                    for tensor in lookup if isinstance(lookup, tuple) else (lookup,):
+                        early_lookups.append(tensor[:full_num_tokens])
+            output = torch.empty_like(hidden_states)
+            mix_out = torch.empty_like(pre_mix)
+            torch.ops.vllm.dsv41_encoder_stage(
+                hidden_states,
+                pre_mix,
+                positions,
+                input_ids,
+                early_lookups,
+                token_mask,
+                output,
+                mix_out,
+                self.encoder_stage_name,
+            )
+            hidden_states, pre_mix = output, mix_out
+            start = DSV41_ENCODER_ONLY_BOUNDARY_LAYER
+        for layer in islice(self.layers, start, layer_end):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
                 assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
@@ -2591,6 +2633,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             if get_forward_context().attn_metadata is None:
                 # Startup profiles MoE and the boundary input before KV caches exist.
                 return boundary_layer.prepare_kv_input(hidden_states, pre_mix, positions)
+            if self.encoder_stage is not None:
+                self.encoder_stage.capture(hidden_states, pre_mix)
             return boundary_layer.write_kv(hidden_states, pre_mix, positions, input_ids)
         if not pp_group.is_last_rank:
             if use_sequence_parallel:
@@ -2846,6 +2890,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         )
 
     @property
+    def encoder_stage(self):
+        return self.model.encoder_stage
+
+    @property
     def decoder_replay_layers(self):
         return self.model.decoder_replay_layers
 
@@ -2927,6 +2975,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         """Select zero-based target layer inputs, using checkpoint IDs as-is."""
+        if getattr(self.model, "encoder_stage_name", None) and any(
+            0 < i < DSV41_ENCODER_ONLY_BOUNDARY_LAYER for i in layers
+        ):
+            raise ValueError("Encoder handoff supports auxiliary outputs at L0 and L20 or later.")
         self.model._set_aux_hidden_state_layers(layers)
 
     def _load_model_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

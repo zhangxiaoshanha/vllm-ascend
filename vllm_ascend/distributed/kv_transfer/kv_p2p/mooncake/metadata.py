@@ -51,6 +51,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
+    encoder_region: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -106,6 +107,7 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
+    encoder_region: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,9 @@ class ReqMeta:
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
     do_virtual: bool = False
+    encoder_ticket: tuple[int, str] | None = None
+    encoder_target: int | None = None
+    encoder_received: bool = False
 
 
 @dataclass(frozen=True)
@@ -219,6 +224,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
     def __init__(self) -> None:
         self.requests: dict[str, ReqMeta] = {}
+        self.encoder_exports: dict[str, tuple[int, str, int]] = {}
         self.push_requests: dict[str, PushReqMeta] = {}
         self.push_send_requests: dict[str, PushSendReqMeta] = {}
         # P request ID -> D completion routing, including pre-dispatch aborts.

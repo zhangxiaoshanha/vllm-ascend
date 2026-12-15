@@ -80,6 +80,8 @@ class EngramModelState(AscendModelState):
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
 
+    encoder_stage = None
+
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
         # a second replay batch in AscendModelState.
@@ -98,6 +100,8 @@ class EngramModelState(AscendModelState):
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
         self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
+        if (getattr(vllm_config, "additional_config", None) or {}).get("encoder_handoff_slots", 0):
+            self.encoder_stage = model.encoder_stage
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
@@ -116,10 +120,12 @@ class EngramModelState(AscendModelState):
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
-        if self.decoder_replay_state is not None:
+        for state in (self.decoder_replay_state, self.encoder_stage):
+            if state is None:
+                continue
             params = new_req_data.sampling_params
-            self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
+            state.keeps_rows[req_index] = params is not None and (
+                params.prompt_logprobs is not None or getattr(params, "prompt_logprob_token_ids", None) is not None
             )
 
     def finish_execution(self, *, failed: bool) -> None:
@@ -131,6 +137,8 @@ class EngramModelState(AscendModelState):
             self._engram_inputs = None
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
+            if self.encoder_stage is not None:
+                self.encoder_stage.finish()
             super().finish_execution(failed=failed)
 
     def prepare_attn(
@@ -224,6 +232,12 @@ class EngramModelState(AscendModelState):
                 PAD_SLOT_ID,
                 NUM_GROUPS=cacheable_groups.numel(),
                 BLOCK=1024,
+            )
+        if self.encoder_stage is not None and not for_capture:
+            # Only the early layers compact. L20+ keeps the original replay floor,
+            # slots, padding and (where enabled) independent decoder replay plan.
+            self.encoder_stage.prepare(
+                input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups, kv_cache_config, replay_np
             )
         # No prefix-cache replay is active for the ordinary request path. Do
         # not opt every FULL graph step into the bounded-replay band metadata:

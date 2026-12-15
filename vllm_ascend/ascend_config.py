@@ -825,6 +825,7 @@ class AscendConfig:
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     dsv41_encoder_only_prefill: bool = False
+    encoder_handoff_slots: int = Field(default=0, ge=0, strict=True)
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
@@ -968,6 +969,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.encoder_handoff_slots and not self.dsv41_encoder_only_prefill:
+            raise ValueError("encoder_handoff_slots requires dsv41_encoder_only_prefill.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

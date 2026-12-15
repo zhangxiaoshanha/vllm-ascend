@@ -25,6 +25,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     declared_kwarg,
+    is_prefix_cacheable,
 )
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -314,7 +315,7 @@ def configure_encoder_only_transfer_groups(
         if selected and (
             len(selected) != len(group.layer_names)
             or len(set(selected)) != len(selected)
-            or not getattr(group, "kv_cache_spec", group).prefix_cacheable
+            or not is_prefix_cacheable(getattr(group, "kv_cache_spec", group))
             or seen.intersection(selected)
         ):
             raise ValueError("DeepSeek V4.1 cache-only handoff requires separate global KV groups.")

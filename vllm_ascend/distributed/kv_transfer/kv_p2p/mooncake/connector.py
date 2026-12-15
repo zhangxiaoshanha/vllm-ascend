@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.models.deepseek_v41.encoder_only_config import is_dsv41_encoder_only_p_enabled
 
 if TYPE_CHECKING:
@@ -303,6 +304,17 @@ class MooncakePullConnector(MooncakeBaseConnector):
         if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        # The direct producer owns the registered KV and optional encoder
+        # buffers. Unregister before releasing their backing allocations.
+        if (
+            getattr(self, "connector_worker", None) is not None
+            and self.kv_transfer_config.kv_role == "kv_producer"
+            and not _uses_memfabric(self.kv_transfer_config)
+        ):
+            global_te.unregister_buffer()
 
 
 class MooncakePushConnector(MooncakeBaseConnector):
