@@ -16,13 +16,30 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
+from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
-from vllm_ascend.worker.v2.model_states.default import ReplayAttnMetadata
 
 from .encoder_handoff import CUT, EncoderPool, replay_rows
+
+
+class _EarlyAttnMetadata(ModelSpecificAttnMetadata):
+    """Keep compact RoPE rows live while the full batch prepares its decode buffers."""
+
+    def __init__(self, positions: torch.Tensor, replay_start: torch.Tensor | None):
+        # A one-row continuation can make both batches look like decode.
+        # The full batch fills the global RoPE buffers before the first layer runs.
+        self.rope = get_cos_and_sin_dsa(positions, use_cache=False)
+        self.replay_start = replay_start
+
+    def get_extra_common_attn_kwargs(self, kv_cache_group_id, num_reqs):
+        return {} if self.replay_start is None else {"replay_start": self.replay_start[:num_reqs]}
+
+    def get_extra_attn_kwargs(self, attn_metadata_builder, num_reqs):
+        return {"rope_views": self.rope}
 
 
 @dataclass
@@ -359,7 +376,7 @@ class EncoderStage:
             mappings = slots.new_full((slots.shape[0], 1), -1)
             early_tables = tuple(torch.zeros_like(t[:1]) for t in tables)
             flags = torch.zeros(1, dtype=torch.bool)
-            extra = None
+            replay_start = None
         else:
             retained = [i for i in range(batch.num_reqs) if i not in step.slots]
             index = torch.tensor(retained, device="cpu").to(device, non_blocking=True)
@@ -373,7 +390,7 @@ class EncoderStage:
                 apply_prefill_as_decode_mask(batch.is_prefilling_np, batch.prefill_runs_as_decode_np)[retained]
             )
             floor = replay[retained]
-            extra = ReplayAttnMetadata(torch.from_numpy(floor).to(device, non_blocking=True)) if floor.any() else None
+            replay_start = torch.from_numpy(floor).to(device, non_blocking=True) if floor.any() else None
         offsets = torch.zeros(len(lens) + 1, dtype=torch.int32)
         np.cumsum(lens, out=offsets.numpy()[1:])
         max_query_len = int(lens.max())
@@ -404,7 +421,7 @@ class EncoderStage:
             positions=positions,
             attn_state=batch.attn_state,
             is_prefilling=flags,
-            model_specific_attn_metadata=extra,
+            model_specific_attn_metadata=_EarlyAttnMetadata(positions, replay_start),
         )
 
     @contextmanager

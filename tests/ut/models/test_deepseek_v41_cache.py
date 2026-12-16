@@ -23,6 +23,7 @@ from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.deepseek_v41_utils import (
     allocate_cache_views,
@@ -65,7 +66,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_swa_cache_spec,
 )
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
+from vllm_ascend.models.deepseek_v41.encoder_stage import EncoderStage, make_step
 from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41SWACache, build_layer_plan
+from vllm_ascend.ops import rope_dsv4
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
 
@@ -1657,6 +1660,50 @@ def _expected_lens(window: int, replay_start: int, positions) -> list[int]:
 
 def _built_lens(metadata) -> list[int]:
     return metadata.ori_topk_length[:, 0].tolist()
+
+
+def test_encoder_handoff_decode_rope_survives_full_batch_build(runtime, monkeypatch):
+    # A one-token replay tail precedes a decode. Both batches use decode
+    # attention, but only the full batch contains the first position.
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    cos = torch.arange(128, dtype=torch.float32).view(-1, 1, 1, 1)
+    state.full_rope_cache["test"] = (cos, -cos)
+    state.registry_summary["test"] = {"default"}
+    state.layer_info["swa"] = ("test", ["default"])
+    state.runtime_buffer["test"] = {"default": (torch.empty_like(cos[:2]), torch.empty_like(cos[:2]))}
+
+    runtime.scheduler_config.max_num_seqs = 2
+    runtime.model_config.max_model_len = 128
+    outer = _swa_builder(runtime)
+    group = AttentionGroup(dsa_v41.DeepseekV41SWABackend, ["swa"], outer.kv_cache_spec, 0)
+    common = _replay_common([64, 0], query_lens=[1, 1], seq_lens=[100, 20])
+    common.is_prefilling.fill_(False)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=2,
+        positions=common.positions,
+        query_start_loc_np=common.query_start_loc_cpu.numpy(),
+        num_scheduled_tokens=common.query_start_loc_cpu.diff().numpy(),
+        seq_lens=common.seq_lens,
+        seq_lens_np=common.seq_lens_cpu.numpy(),
+        is_prefilling_np=torch.tensor([True, False]).numpy(),
+        prefill_runs_as_decode_np=torch.tensor([True, False]).numpy(),
+        attn_state=None,
+    )
+    early = EncoderStage(None, runtime)._early_metadata(
+        batch,
+        (common.block_table_tensor,),
+        common.slot_mapping.unsqueeze(0),
+        [[group]],
+        SimpleNamespace(kv_cache_groups=[group]),
+        common.replay_start.numpy(),
+        make_step(batch, {0: 0}, None, None, 1),
+    )["swa"]
+    full = outer.build(0, common)
+    assert full.cos["swa"].flatten().tolist() == [99, 19]
+    assert early.cos["swa"].item() == 19
+    assert early.sin["swa"].item() == -19
 
 
 def test_a_replayed_window_is_floored_at_the_replay_start(runtime):
