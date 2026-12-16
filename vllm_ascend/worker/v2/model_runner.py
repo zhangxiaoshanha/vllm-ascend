@@ -1176,6 +1176,11 @@ class NPUModelRunner(GPUModelRunner):
                 _, _, budget = manager._batch_budget
                 drafts = batch_state.num_draft_tokens_np
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
+        if batch_state is not None and batch_state.has_prefill:
+            stage = getattr(getattr(self, "model_state", None), "encoder_stage", None)
+            if stage is not None and stage.prepare_dispatch(batch_state, scheduler_output.scheduled_cached_reqs):
+                batch_state = batch_state._replace(decode_graph_eligible=False)
+                uniform_token_count = None
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)

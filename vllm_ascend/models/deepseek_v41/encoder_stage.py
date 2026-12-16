@@ -3,7 +3,7 @@
 """MRV2 request-level continuation at the Flash L19/L20 boundary."""
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
@@ -26,6 +26,17 @@ from .encoder_handoff import CUT, EncoderPool, replay_rows
 
 
 @dataclass
+class EncoderContinuation:
+    """A D slot pinned between consecutive chunks of the same remote prompt."""
+
+    pool: EncoderPool
+    slot: int
+    length: int
+    next_pos: int
+    blocks: tuple[list[int], ...]
+
+
+@dataclass
 class EncoderStep:
     pool: EncoderPool | None
     slots: dict[int, int]
@@ -34,6 +45,9 @@ class EncoderStep:
     counts: torch.Tensor | None
     metadata: dict | None = None
     dummy: bool = False
+    # Only split requests need a nontrivial source interval or a longer lease.
+    source_offsets: dict[int, int] = field(default_factory=dict)
+    unfinished: set[int] = field(default_factory=set)
 
     def merge(self, hidden, mix, output, mix_out):
         # Only L0-L19 are compacted. Put every row back at its original
@@ -50,8 +64,9 @@ class EncoderStep:
         for row, slot in self.slots.items():
             begin, end = self.offsets[row : row + 2]
             count = int(end - begin)
-            output[begin:end].copy_(self.pool.views["states"][slot, :count])
-            mix_out[begin:end].copy_(self.pool.views["mix"][slot, :count])
+            first = self.source_offsets.get(row, 0)
+            output[begin:end].copy_(self.pool.views["states"][slot, first : first + count])
+            mix_out[begin:end].copy_(self.pool.views["mix"][slot, first : first + count])
 
 
 def coordinate_width(dp_size, chosen, early_width):
@@ -67,6 +82,8 @@ def coordinate_width(dp_size, chosen, early_width):
     info[0, group.rank_in_group] = int(bool(chosen))
     info[1, group.rank_in_group] = early_width
     dist.all_reduce(info, group=group.cpu_group)
+    if early_width >= 0 and (info[1] < 0).any():
+        raise RuntimeError("A DP peer rejected a discontinuous Flash encoder replay")
     return bool(info[0].any()), info[1]
 
 
@@ -88,30 +105,64 @@ def make_step(batch, slots, pool, counts, dp_size):
     return EncoderStep(pool, slots, early, offsets, counts, dummy=dummy)
 
 
-def select_slots(batch, pool, replay, keeps_rows):
+def _valid_layout(batch, lens):
+    # CPU draft widths can be estimates. Core preserves the total width of
+    # the verification prefix and the exact boundaries of every prefill.
+    if batch.query_start_loc_np[0] != 0 or batch.query_start_loc_np[batch.num_reqs] != batch.num_tokens:
+        return False
+    scheduled = batch.num_scheduled_tokens[: batch.num_reqs]
+    if np.any(lens <= 0):
+        return False
+    if np.array_equal(lens, scheduled):
+        return getattr(batch, "num_admitted_draft_tokens", None) is None
+    drafts = batch.num_draft_tokens_per_req
+    if drafts is None or batch.query_start_loc is None:
+        return False
+    drafts = drafts[: batch.num_reqs]
+    if batch.num_draft_tokens == 0:
+        return np.array_equal(lens, scheduled - drafts)
+    n = np.count_nonzero(drafts)
+    total = int(drafts.sum())
+    return (
+        n > 0
+        and np.all(drafts[:n] > 0)
+        and np.array_equal(lens[n:], scheduled[n:])
+        and 0 < batch.num_draft_tokens < total
+        and batch.num_tokens == scheduled.sum() - total + batch.num_draft_tokens
+    )
+
+
+def select_slots(batch, pool, replay, keeps_rows, continuations=None):
     selected = {}
+    lens = np.diff(batch.query_start_loc_np[: batch.num_reqs + 1])
+    layout_ok = _valid_layout(batch, lens)
     for row, key in enumerate(batch.req_ids[: batch.num_reqs]):
-        if key not in pool.ready:
+        cursor = continuations.get(key) if continuations else None
+        if cursor is not None:
+            slot, length = cursor.slot, cursor.length
+        elif key in pool.ready:
+            slot, length = pool.ready[key]
+        else:
             continue
-        slot, length = pool.ready[key]
         start = length - replay_rows(length, pool.block)
+        expected = cursor.next_pos if cursor is not None else start
         if not batch.is_prefilling_np[row] or batch.prefill_len_np[row] != length:
             reason = "stale"
         elif keeps_rows[batch.idx_mapping_np[row]]:
             reason = "prompt_scores"
-        elif not (batch.num_computed_prefill_tokens_np[row] == replay[row] == start):
+        elif replay[row] != start or batch.num_computed_prefill_tokens_np[row] != expected:
             reason = "floor"
-        elif batch.query_start_loc_np[row + 1] - batch.query_start_loc_np[row] != length - start:
-            reason = "split"
-        elif (
-            batch.num_tokens != batch.query_start_loc_np[batch.num_reqs]
-            or getattr(batch, "num_admitted_draft_tokens", None) is not None
-            or (batch.num_draft_tokens_per_req is not None and batch.num_draft_tokens_per_req[row] != 0)
-        ):
+        elif not layout_ok or (batch.num_draft_tokens_per_req is not None and batch.num_draft_tokens_per_req[row] != 0):
             reason = "draft_layout"
+        elif expected + lens[row] > length:
+            reason = "overrun"
         else:
             selected[row] = slot
             continue
+        if cursor is not None:
+            # Once L0-L19 have been skipped, restarting in the middle would
+            # read an unbuilt window. Normal preemption removes the cursor.
+            raise RuntimeError(f"Discontinuous Flash encoder replay for {key}: {reason}")
         pool.cancel(key, reason)
         logger.debug("Flash fallback request=%s reason=%s", key, reason)
     return selected
@@ -125,12 +176,44 @@ class EncoderStage:
         self.export = None
         self.early_groups = None
         self.admitted_blocks: dict[str, tuple[list[int], ...]] = {}
+        self.continuations: dict[str, EncoderContinuation] = {}
         self.keeps_rows = np.zeros(config.scheduler_config.max_num_seqs, dtype=np.bool_)
 
-    def finish(self):
+    def remove_request(self, key: str):
+        self.admitted_blocks.pop(key, None)
+        cursor = self.continuations.pop(key, None)
+        if cursor is not None:
+            cursor.pool.stats["split_aborted"] += 1
+            cursor.pool.retire([cursor.slot])
+
+    def prepare_dispatch(self, batch_state, cached):
+        """Mirror MRV2's page appends before dispatch, including a one-row tail."""
+        if self.model._encoder_only_prefill:
+            return False
+        if self.continuations:
+            for key, extra in zip(cached.req_ids, cached.new_block_ids, strict=True):
+                cursor = self.continuations.get(key)
+                if cursor is not None and extra is not None:
+                    for pages, added in zip(cursor.blocks, extra, strict=True):
+                        pages.extend(added)
+        if not batch_state.decode_graph_eligible:
+            return False
+        # A one-token chunk over existing context looks like decode to
+        # Core. Keep it on the mixed route before the cross-DP graph vote.
+        if any(key in self.continuations for key in batch_state.req_ids):
+            return True
+        if self.admitted_blocks and has_kv_transfer_group():
+            pool = get_kv_transfer_group().connector_worker.encoder_pool
+            return pool is not None and any(key in pool.ready for key in batch_state.req_ids)
+        return False
+
+    def finish(self, *, failed=False):
         if self.step is not None and self.step.slots:
             assert self.step.pool is not None
-            self.step.pool.retire(list(self.step.slots.values()))
+            self.step.pool.retire([slot for row, slot in self.step.slots.items() if row not in self.step.unfinished])
+        if failed:
+            for key in list(self.continuations):
+                self.remove_request(key)
         self.step = None
         self.export = None
         self.admitted_blocks.clear()
@@ -153,23 +236,27 @@ class EncoderStage:
             return
         if mode == CUDAGraphMode.FULL:
             # A one-token chunk may have been admitted as a decode.
+            if (
+                self.continuations
+                and not batch.is_dummy
+                and any(key in self.continuations for key in batch.req_ids[: batch.num_reqs])
+            ):
+                raise RuntimeError("An active Flash replay cannot enter a FULL graph")
             if not batch.is_dummy and pool is not None and pool.ready:
                 for key in batch.req_ids[: batch.num_reqs]:
                     pool.cancel(key, "full")
             return
+        dp_size = self.config.parallel_config.data_parallel_size
         chosen = {}
         copies = []
-        if not batch.is_dummy and pool is not None and pool.ready:
-            for row, slot in select_slots(batch, pool, replay, self.keeps_rows).items():
-                key = batch.req_ids[row]
-                plan = pool.plan_restore(slot, int(batch.prefill_len_np[row]), self.admitted_blocks.get(key))
-                if plan is None:
-                    pool.cancel(key, "invalid_destination")
-                    logger.debug("Flash fallback request=%s reason=invalid_destination", key)
-                    continue
-                chosen[row] = slot
-                copies.extend(plan)
-        dp_size = self.config.parallel_config.data_parallel_size
+        if not batch.is_dummy and (self.continuations or (pool is not None and pool.ready)):
+            try:
+                chosen, copies = self._plan(batch, pool, replay)
+            except RuntimeError:
+                # Do not strand peers (including idle ranks) in their width
+                # reduction if a pinned stream is no longer safe to continue.
+                coordinate_width(dp_size, {}, -1)
+                raise
         early_width = batch.num_tokens_after_padding
         if chosen:
             early_width = max(1, batch.num_tokens - sum(int(batch.num_scheduled_tokens[i]) for i in chosen))
@@ -190,11 +277,63 @@ class EncoderStage:
             batch.num_tokens_after_padding,
         )
         for row in chosen:
-            pool.ready.pop(batch.req_ids[row])
+            key = batch.req_ids[row]
+            cursor = self.continuations.get(key)
+            length = int(batch.prefill_len_np[row])
+            pos = int(batch.num_computed_prefill_tokens_np[row])
+            end = pos + int(batch.num_scheduled_tokens[row])
+            if cursor is None:
+                pool.ready.pop(key)
+            else:
+                step.source_offsets[row] = pos - (length - replay_rows(length, pool.block))
+            if end < length:
+                if cursor is None:
+                    blocks = tuple(list(pages) for pages in self.admitted_blocks[key])
+                    self.continuations[key] = EncoderContinuation(pool, chosen[row], length, end, blocks)
+                    pool.stats["split_started"] += 1
+                else:
+                    cursor.next_pos = end
+                step.unfinished.add(row)
+            elif cursor is not None:
+                del self.continuations[key]
         if step.early.numel():
             step.metadata = self._early_metadata(batch, tables, slots, groups, cache_config, replay, step)
         for dst, src in copies:
             dst.copy_(src)
+
+    def _plan(self, batch, pool, replay):
+        if pool is None:
+            raise RuntimeError("Lost Flash encoder pool during replay")
+        chosen = {}
+        copies = []
+        for row, slot in select_slots(batch, pool, replay, self.keeps_rows, self.continuations).items():
+            key = batch.req_ids[row]
+            cursor = self.continuations.get(key)
+            length = int(batch.prefill_len_np[row])
+            end = int(batch.num_computed_prefill_tokens_np[row]) + int(batch.num_scheduled_tokens[row])
+            if end < length and cursor is not None:
+                chosen[row] = slot
+                continue
+            blocks = cursor.blocks if cursor is not None else self.admitted_blocks.get(key)
+            if end < length:
+                # Reject a mixed FULL configuration before skipping any row.
+                compilation = getattr(self.config, "compilation_config", None)
+                if getattr(compilation, "cudagraph_mode", None) == CUDAGraphMode.FULL:
+                    pool.cancel(key, "full")
+                    continue
+                plan = pool.plan_restore(slot, length, blocks, through=end) if blocks is not None else None
+            else:
+                plan = pool.plan_restore(slot, length, blocks)
+            if plan is None:
+                if cursor is not None:
+                    raise RuntimeError(f"Invalid final Flash cache allocation for {key}")
+                pool.cancel(key, "invalid_destination")
+                logger.debug("Flash fallback request=%s reason=invalid_destination", key)
+                continue
+            chosen[row] = slot
+            if end == length:
+                copies.extend(plan)
+        return chosen, copies
 
     def _early_metadata(self, batch, tables, slots, groups, cache_config, replay, step):
         # The two calls must not reuse builder-owned SMLA or C2 workspaces.
@@ -224,7 +363,7 @@ class EncoderStage:
         else:
             retained = [i for i in range(batch.num_reqs) if i not in step.slots]
             index = torch.tensor(retained, device="cpu").to(device, non_blocking=True)
-            lens = batch.num_scheduled_tokens[retained]
+            lens = np.diff(step.offsets)[retained]
             seq_np = batch.seq_lens_np[retained]
             seq = batch.seq_lens.index_select(0, index)
             positions = batch.positions.index_select(0, step.early)
@@ -237,13 +376,24 @@ class EncoderStage:
             extra = ReplayAttnMetadata(torch.from_numpy(floor).to(device, non_blocking=True)) if floor.any() else None
         offsets = torch.zeros(len(lens) + 1, dtype=torch.int32)
         np.cumsum(lens, out=offsets.numpy()[1:])
+        max_query_len = int(lens.max())
+        if not step.dummy and int(batch.num_scheduled_tokens[: batch.num_reqs].sum()) != batch.num_tokens:
+            # MRV2 balances the draft budget on CPU but redistributes it on
+            # device. Keep both layouts, as in the original DSA metadata.
+            # Verification rows form a prefix and are never removed.
+            actual = batch.query_start_loc[: batch.num_reqs + 1]
+            widths = (actual[1:] - actual[:-1]).index_select(0, index)
+            offsets_gpu = torch.cat((actual[:1], widths.cumsum(0, dtype=actual.dtype)))
+            max_query_len = max(max_query_len, int(batch.num_scheduled_tokens[retained].max()))
+        else:
+            offsets_gpu = offsets.to(device, non_blocking=True)
         return build_attn_metadata(
             attn_groups=self.early_groups,
             num_reqs=len(lens),
             num_tokens=step.early.numel(),
-            query_start_loc_gpu=offsets.to(device, non_blocking=True),
+            query_start_loc_gpu=offsets_gpu,
             query_start_loc_cpu=offsets,
-            max_query_len=int(lens.max()),
+            max_query_len=max_query_len,
             seq_lens=seq,
             seq_lens_np=seq_np,
             max_seq_len=self.config.model_config.max_model_len,
@@ -337,9 +487,17 @@ class EncoderStage:
             assert step.pool is not None
             for row, slot in step.slots.items():
                 rows = int(step.offsets[row + 1] - step.offsets[row])
-                step.pool.stats["resumed"] += 1
+                step.pool.stats["chunks"] += 1
                 step.pool.stats["rows"] += rows
-                logger.debug("Flash resumed remote_request=%s rows=%d", step.pool.remote_ids.get(slot), rows)
+                if row not in step.unfinished:
+                    step.pool.stats["resumed"] += 1
+                    if row in step.source_offsets:
+                        step.pool.stats["split_completed"] += 1
+                    logger.debug(
+                        "Flash resumed remote_request=%s rows=%d",
+                        step.pool.remote_ids.get(slot),
+                        step.source_offsets.get(row, 0) + rows,
+                    )
         else:
             output.copy_(hidden)
             mix_out.copy_(mix)

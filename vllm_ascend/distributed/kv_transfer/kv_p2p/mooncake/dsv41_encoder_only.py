@@ -38,7 +38,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
     """Produce and consume the zero-output handoff while sharing Pull leases."""
 
     _exports: dict[str, Ticket] | None = None
-    _max_handoff_rows: int = 0
+    _accept_handoff: bool = False
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
         # Validate the layout before the Pull scheduler starts its background threads.
@@ -61,11 +61,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
             self._exports = {}
             self._available = list(range(slots))
             self._waiting_lengths: dict[str, int] = {}
-        if slots and self.kv_transfer_config.is_kv_consumer:
-            cfg = vllm_config.scheduler_config
-            self._max_handoff_rows = min(
-                cfg.max_num_batched_tokens, getattr(cfg, "max_num_scheduled_tokens", None) or cfg.max_num_batched_tokens
-            )
+        self._accept_handoff = bool(slots and self.kv_transfer_config.is_kv_consumer)
 
     def _release_export(self, request_id: str) -> None:
         if self._exports is None:
@@ -114,15 +110,14 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
 
     def _incoming_ticket(self, req, external):
         params = req.kv_transfer_params or {}
-        if not external or params.get("do_virtual") or params.get("encoder_ticket") is None:
+        if not self._accept_handoff or not external or params.get("do_virtual") or params.get("encoder_ticket") is None:
             return None
         sampling = getattr(req, "sampling_params", None)
         # Reject known fallbacks before hashing a long prompt or issuing an
-        # optional READ. The actual step budget is still checked on the worker.
+        # optional READ. The D worker can consume a ticket across several steps.
         if (
             getattr(sampling, "prompt_logprobs", None) is not None
             or getattr(sampling, "prompt_logprob_token_ids", None) is not None
-            or replay_rows(req.num_prompt_tokens, self._handoff_block_size) > self._max_handoff_rows
         ):
             return None
         return Ticket.parse(params, req.prompt_token_ids)
@@ -304,7 +299,7 @@ class DeepseekV41EncoderOnlyPullWorker(MooncakePullConnectorWorker):
                 if req.encoder_ticket is not None and not req.do_virtual:
                     self.encoder_pool.reserve(req_id, req)
                     if self.encoder_pool.stats["tickets"] % 128 == 0:
-                        logger.info("Flash encoder handoff cumulative worker counts %s", dict(self.encoder_pool.stats))
+                        logger.info("Flash encoder handoff cumulative worker counts %s", self.encoder_pool.snapshot())
         super().start_load_kv(metadata)
 
     def get_transfer_results(self):
@@ -322,6 +317,12 @@ class DeepseekV41EncoderOnlyPullConnector(MooncakePullConnector):
     """Select the encoder-only scheduling and registration policy by role."""
 
     supports_dsv41_encoder_only_prefill = True
+
+    def shutdown(self) -> None:
+        pool = getattr(self.connector_worker, "encoder_pool", None)
+        if pool is not None and pool.stats["tickets"]:
+            logger.info("Flash encoder handoff final worker counts %s", pool.snapshot())
+        super().shutdown()
 
     def get_transfer_results(self, finished_req_ids):
         pool = getattr(self.connector_worker, "encoder_pool", None)

@@ -18,7 +18,7 @@ from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool, Ticket
 def scheduler():
     obj = object.__new__(mc.DeepseekV41EncoderOnlyPrefillScheduler)
     obj._handoff_block_size = 64
-    obj._max_handoff_rows = 2048
+    obj._accept_handoff = True
     obj.engine_id = "P"
     obj._waiting_lengths = {}
     obj._reqs_need_recv = {}
@@ -115,9 +115,9 @@ def handoff():
     )
 
 
-def incoming(ticket, external=384, *, budget=2048, sampling=None, **overrides):
+def incoming(ticket, external=384, *, enabled=True, sampling=None, **overrides):
     d = scheduler()
-    d._max_handoff_rows = budget
+    d._accept_handoff = enabled
     params = handoff()
     tokens = [1] * 384
     params["encoder_ticket"] = ticket.encode(params, tokens)
@@ -377,11 +377,35 @@ def test_delayed_export_uses_actual_overlap_and_never_publishes_a_partial_tail()
 
 def test_skip_read_when_the_consumer_cannot_resume():
     ticket = Ticket(0, "12" * 16, 384)
-    assert incoming(ticket, budget=128).encoder_ticket
+    assert incoming(ticket).encoder_ticket
     for request in (
-        incoming(ticket, budget=0),
-        incoming(ticket, budget=127),
+        incoming(ticket, enabled=False),
         incoming(ticket, sampling=NS(prompt_logprobs=0)),
         incoming(ticket, sampling=NS(prompt_logprob_token_ids=[1])),
     ):
         assert request.encoder_ticket is None and request.num_external_tokens == 384
+
+
+def test_worker_snapshot_counts_tickets_separately_from_ready_and_chunks():
+    pool = EncoderPool(1, 64, torch.device("cpu"))
+    assert pool.snapshot()["resumed_pct_of_tickets"] is None
+    for key in ("cancel_before", "replay", "ok"):
+        req = NS(encoder_received=True, remote_request_id=key, local_num_prompt_tokens=43000)
+        pool.reserve(key, req)
+        if key == "cancel_before":
+            pool.cancel(key)
+        pool.complete(key, False)
+        if key == "replay":
+            pool.cancel(key, "draft_layout")
+    pool.stats.update(resumed=1, chunks=3, rows=184, split_started=1, split_completed=1)
+    snap = pool.snapshot()
+    assert snap["tickets"] == 3 and snap["ready"] == 2
+    assert snap["cancelled_before_ready"] == 1
+    assert snap["resumed_pct_of_tickets"] == 33.33
+    assert snap["pct_of_ready"] == {"resumed": 50, "draft_layout": 50}
+    obj = object.__new__(mc.DeepseekV41EncoderOnlyPullConnector)
+    obj.connector_worker = NS(encoder_pool=pool)
+    with patch.object(mc.MooncakePullConnector, "shutdown") as close, patch.object(mc.logger, "info") as log:
+        obj.shutdown()
+    close.assert_called_once()
+    assert log.call_args.args[-1] == snap

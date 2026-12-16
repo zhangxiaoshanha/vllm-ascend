@@ -451,3 +451,144 @@ def test_admission_uses_cpu_destinations_and_releases_on_finish(monkeypatch, blo
     assert pool.planes[0].cache.count_nonzero().item() == 128 * 512
     adapter.finish()
     assert pool.available == [0] and not pool.remote_ids
+
+
+def _chunk(batch, floor, offset, size):
+    batch.num_computed_prefill_tokens_np[1] = floor + offset
+    batch.num_scheduled_tokens[1] = size
+    batch.num_tokens = size + 5
+    batch.query_start_loc_np = np.array([0, 1, 1 + size, size + 5], dtype=np.int32)
+    batch.seq_lens[1] = int(floor + offset + size)
+    batch.seq_lens_np[1] = floor + offset + size
+    batch.decode_graph_eligible = size == 1
+    return batch
+
+
+@pytest.mark.parametrize("block,length", [(64, 43000), (128, 43000), (64, 43008), (128, 43009), (128, 43135)])
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, block, length, mode):
+    adapter, _ = make_stage(monkeypatch, block=block)
+    pool, tables = make_pool(block, length, False)
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
+    pool.reserve("new", NS(encoder_received=True, remote_request_id="p", local_num_prompt_tokens=length))
+    pool.complete("new", False)
+    pool.views["states"][0].copy_(torch.arange(pool.views["states"].shape[1])[:, None, None])
+    pool.views["mix"][0].copy_(torch.arange(pool.views["mix"].shape[1])[:, None])
+    for name in ("swa", "ring", "main", "index", "scale"):
+        pool.views[name].fill_(7)
+    batch, replay = batch_for(length, block)
+    floor = int(replay[1])
+    total = length - floor
+    # The final physical page can arrive with a later CachedRequestData.
+    ids = tuple(t[1].tolist() for t in tables)
+    initial = tuple(pages[: length // block] for pages in ids)
+    adapter.admitted_blocks["new"] = initial
+    delta = tuple(pages[length // block :] for pages in ids)
+    monkeypatch.setattr(adapter, "early_context", lambda *args: nullcontext())
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.model.run_backbone_layers",
+        lambda m, h, mix, *args, **kwargs: (h + 1, mix + 2, None),
+    )
+    pos = 0
+    for i, size in enumerate([100, total - 101, 1]):
+        _chunk(batch, floor, pos, size)
+        cached = NS(req_ids=["new"], new_block_ids=[delta if i == 1 else None])
+        assert adapter.prepare_dispatch(batch, cached) == (i == 2)
+        adapter.prepare(batch, mode, tables, torch.zeros(len(tables), 320), [], None, replay)
+        assert adapter.step.slots == {1: 0} and adapter.step.early.numel() == 5
+        assert not pool.available and not pool.ready
+        h = torch.zeros(batch.num_tokens_after_padding, 4, 5120, dtype=torch.bfloat16)
+        m = torch.zeros(batch.num_tokens_after_padding, 4)
+        out, mix = torch.empty_like(h), torch.empty_like(m)
+        adapter.run(h, m, batch.positions, batch.positions, [], torch.empty(0), out, mix)
+        assert torch.equal(out[1 : size + 1], pool.views["states"][0, pos : pos + size])
+        assert torch.equal(mix[1 : size + 1], pool.views["mix"][0, pos : pos + size])
+        assert torch.all(out[adapter.step.early] == 1) and not out[batch.num_tokens :].any()
+        pos += size
+        if pos < total:
+            assert all(not plane.cache.any() for plane in pool.planes)
+            assert adapter.continuations["new"].next_pos == floor + pos
+            assert not pool.stats["resumed"]
+        adapter.finish()
+        if pos < total:
+            overflow = NS(encoder_target=None)
+            pool.reserve("other", overflow)
+            assert overflow.encoder_target is None and not pool.available
+    assert pool.available == [0] and not adapter.continuations and not pool.remote_ids
+    assert pool.stats["rows"] == total and pool.stats["chunks"] == 3
+    assert pool.stats["split_completed"] == pool.stats["split_started"] == pool.stats["resumed"] == 1
+    assert pool.planes[0].cache.count_nonzero() == 128 * 512
+    assert all(not plane.cache[0].any() for plane in pool.planes)
+    for plane, index in pool._active_planes(length):
+        assert plane.cache.any()
+
+
+@pytest.mark.parametrize("reason", ["preempt", "abort", "failed", "gap", "bad_page", "full"])
+def test_split_cleanup_and_discontinuity(monkeypatch, reason):
+    adapter, _ = make_stage(monkeypatch)
+    pool, tables = make_pool(64, 43000, False)
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
+    pool.ready["new"] = (0, 43000)
+    pool.available.clear()
+    batch, replay = batch_for()
+    adapter.admitted_blocks["new"] = tuple(t[1].tolist() for t in tables)
+    _chunk(batch, 42816, 0, 100)
+    adapter.prepare(batch, CUDAGraphMode.NONE, tables, torch.zeros(1, 256), [], None, replay)
+    adapter.finish(failed=reason == "failed")
+    if reason in ("preempt", "abort"):
+        from vllm_ascend.models.deepseek_v41.engram.model_state import AscendModelState, EngramModelState
+
+        monkeypatch.setattr(AscendModelState, "remove_request", lambda self, key: None)
+        state = EngramModelState.__new__(EngramModelState)
+        state.encoder_stage = adapter
+        state.remove_request("new")
+        state.remove_request("new")
+    elif reason != "failed":
+        _chunk(batch, 42816, 101 if reason == "gap" else 100, 84)
+        if reason == "bad_page":
+            adapter.continuations["new"].blocks[pool.planes[-1].group][-1] = 0
+        mode = CUDAGraphMode.FULL if reason == "full" else CUDAGraphMode.NONE
+        with pytest.raises(RuntimeError, match="Flash"):
+            adapter.prepare(batch, mode, tables, torch.zeros(1, 256), [], None, replay)
+        adapter.finish(failed=True)
+    assert not adapter.continuations and pool.available == [0]
+    assert pool.stats["split_aborted"] == 1
+    assert all(not plane.cache.any() for plane in pool.planes)
+
+
+@pytest.mark.parametrize(
+    "accepted,host,device", [(0, [1, 1], [1, 1]), (1, [2, 1], [1, 2]), (3, [3, 2], [2, 3]), (6, [4, 4], [4, 4])]
+)
+@pytest.mark.parametrize("block", [64, 128])
+def test_adaptive_verification_keeps_distinct_device_boundaries(monkeypatch, block, accepted, host, device):
+    adapter, pool = make_stage(monkeypatch, block=block)
+    batch, replay = batch_for(43000, block)
+    width = int(43000 - replay[1])
+    order = [0, 2, 1]
+    for name in (
+        "is_prefilling_np",
+        "idx_mapping_np",
+        "num_computed_prefill_tokens_np",
+        "prefill_len_np",
+        "seq_lens_np",
+        "seq_lens",
+    ):
+        setattr(batch, name, getattr(batch, name)[order])
+    batch.req_ids = ["verify0", "verify1", "new"]
+    batch.num_scheduled_tokens = np.array([4, 4, width], np.int32)
+    batch.num_draft_tokens_per_req = np.array([3, 3, 0], np.int32)
+    batch.num_draft_tokens = accepted
+    batch.num_tokens = 2 + accepted + width
+    batch.query_start_loc_np = np.cumsum([0, *host, width], dtype=np.int32)
+    batch.query_start_loc = torch.tensor([0, *device, width]).cumsum(0, dtype=torch.int32)
+    original = batch.query_start_loc.clone()
+    adapter.prepare(batch, CUDAGraphMode.PIECEWISE, (), torch.zeros(1, 256), [], None, replay[order])
+    assert adapter.step.slots == {2: 0}
+    meta = adapter.step.metadata
+    assert meta["num_tokens"] == 2 + accepted
+    assert meta["query_start_loc_gpu"].tolist() == original[:3].tolist()
+    assert meta["query_start_loc_cpu"].tolist() == batch.query_start_loc_np[:3].tolist()
+    assert meta["max_query_len"] >= max(device)
+    assert torch.equal(batch.query_start_loc, original)
+    adapter.finish()
+    assert pool.available == [0]

@@ -469,6 +469,20 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
 
+@pytest.mark.parametrize("pinned", [True, False])
+def test_encoder_continuation_forces_mixed_dispatch_before_dp_vote(pinned):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    state = _make_batch_state([42999], [1], [43000])
+    cached = SimpleNamespace(req_ids=["req-0"], new_block_ids=[None])
+    stage = runner.model_state.encoder_stage = SimpleNamespace(prepare_dispatch=Mock(return_value=pinned))
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(scheduled_cached_reqs=cached), False)
+    stage.prepare_dispatch.assert_called_once_with(state, cached)
+    assert gathered.decode_graph_eligible is not pinned
+    assert uniform == (None if pinned else 1)
+
+
 @pytest.mark.parametrize("uses_flashmla", [False, True])
 @pytest.mark.parametrize("graph_eligible", [False, True])
 def test_gather_decode_batch_preserves_upstream_graph_gate(uses_flashmla, graph_eligible):

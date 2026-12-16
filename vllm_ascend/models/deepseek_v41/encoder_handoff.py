@@ -175,12 +175,41 @@ class EncoderPool:
         else:
             self.stats["capacity"] += 1
 
+    def snapshot(self):
+        # Keep request outcomes separate from chunk counts. Some tickets
+        # can still be waiting for a READ or another replay step.
+        counts = dict(self.stats)
+        tickets, ready = self.stats["tickets"], self.stats["ready"]
+        percentages = {
+            key: round(100 * self.stats[key] / ready, 2) if ready else None
+            for key in (
+                "resumed",
+                "draft_layout",
+                "floor",
+                "stale",
+                "overrun",
+                "invalid_destination",
+                "prompt_scores",
+                "full",
+                "cancelled",
+                "split_aborted",
+            )
+            if key == "resumed" or self.stats[key]
+        }
+        return {
+            **counts,
+            "pct_of_ready": percentages,
+            "resumed_pct_of_tickets": round(100 * self.stats["resumed"] / tickets, 2) if tickets else None,
+        }
+
     def complete(self, key: str, failed: bool) -> None:
         req = self.pending.pop(key, None)
         if req is None:
             return
         if failed or key in self.cancelled or not req.encoder_received:
-            self.stats["kv_error" if failed else "cancelled" if key in self.cancelled else "read_miss"] += 1
+            self.stats[
+                "kv_error" if failed else "cancelled_before_ready" if key in self.cancelled else "read_miss"
+            ] += 1
             self.available.append(req.encoder_target)
         else:
             self.stats["ready"] += 1
@@ -268,7 +297,7 @@ class EncoderPool:
             offsets[plane.name] = index + 1
             yield plane, index
 
-    def plan_restore(self, slot: int, length: int, block_ids):
+    def plan_restore(self, slot: int, length: int, block_ids, *, through: int | None = None):
         """Validate every destination before writing any plane.
 
         MRV2 sends the full CPU block list on admission and on resume. Use
@@ -292,6 +321,15 @@ class EncoderPool:
             seen = set()
             while start < count:
                 if page >= len(pages):
+                    # An initial chunk can stop before the unaligned final
+                    # page has been allocated. This dry run never writes KV.
+                    if (
+                        through is not None
+                        and ratio
+                        and page == len(pages) == length // self.block
+                        and page * self.block >= through
+                    ):
+                        break
                     return None
                 block_id = int(pages[page])
                 if not 0 < block_id < plane.cache.shape[0] or block_id in seen:

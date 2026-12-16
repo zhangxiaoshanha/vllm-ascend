@@ -262,6 +262,33 @@ def _distributed_replay_worker(rank, init_method):
                     stage.finish()
                     assert stage.step is None
                     dist.monitored_barrier(timeout=timedelta(seconds=30))
+            # A split handoff stays pinned while a peer runs an idle
+            # forward with its connector disabled between chunks.
+            from collections import Counter
+
+            pool.stats = Counter()
+            pool.plan_restore = lambda *args, **kwargs: []
+            for broken in (False, True):
+                for begin, size in ((0, 100), (100, 84)):
+                    batch.is_dummy = rank != 0 and (rank != 1 or not begin)
+                    connector.set_disabled(batch.is_dummy)
+                    batch.num_tokens = size
+                    batch.query_start_loc_np = np.array([0, size])
+                    batch.num_scheduled_tokens = np.array([size])
+                    batch.num_computed_prefill_tokens_np = [42816 + begin + int(bool(begin and broken))]
+                    if rank == 0 and not begin:
+                        stage.admitted_blocks["new"] = ()
+                        pool.ready["new"] = 0, 43000
+                    if broken and begin:
+                        with pytest.raises(RuntimeError, match="Flash"):
+                            stage.prepare(batch, CUDAGraphMode.PIECEWISE, (), None, [], None, np.array([42816]))
+                        stage.finish(failed=True)
+                    else:
+                        stage.prepare(batch, CUDAGraphMode.PIECEWISE, (), None, [], None, np.array([42816]))
+                        assert stage.step.counts.tolist() == [1, 192, 192, 192]
+                        stage.finish()
+                assert not stage.continuations
+                dist.monitored_barrier(timeout=timedelta(seconds=30))
     finally:
         dist.destroy_process_group()
 

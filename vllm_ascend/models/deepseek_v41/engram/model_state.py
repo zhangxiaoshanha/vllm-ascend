@@ -131,6 +131,11 @@ class EngramModelState(AscendModelState):
                 params.prompt_logprobs is not None or getattr(params, "prompt_logprob_token_ids", None) is not None
             )
 
+    def remove_request(self, req_id: str) -> None:
+        if self.encoder_stage is not None:
+            self.encoder_stage.remove_request(req_id)
+        super().remove_request(req_id)
+
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement
         # beside the input preparation instead of exposing them to the runner.
@@ -141,7 +146,7 @@ class EngramModelState(AscendModelState):
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
             if self.encoder_stage is not None:
-                self.encoder_stage.finish()
+                self.encoder_stage.finish(failed=failed)
             super().finish_execution(failed=failed)
 
     def prepare_attn(
