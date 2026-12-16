@@ -1491,13 +1491,23 @@ that includes that change to get the optimization with the same serving flags.
     for the entire replay interval. With 43,000 prompt tokens this interval
     contains 184 rows for block size 64 or 248 for block size 128. D restores
     the original row order before L20, which retains the usual replay and
-    sampling layout. Later decoder layers rebuild their own SWA.
+    sampling layout. Later decoder layers rebuild their own SWA. A producer
+    reserves its slot when a scheduled chunk first overlaps this interval
+    and retains it until the original Pull lease is released. D checks
+    all destination pages on admission before writing the first cache row.
+    Idle data-parallel ranks participate in width coordination with their
+    connector disabled when a busy rank runs a coordinated mixed step.
 
     Sixteen slots reserve about 163 MiB per worker at block size 64 or
     205 MiB at block size 128, including alignment headroom. Start with
-    the cold prompt above and check the D debug log for `Flash resumed`.
-    Compare greedy token IDs against a run with zero slots. Repeat with
-    a warm prefix and a mixed decode batch. If slots are exhausted, the
+    the cold prompt above and match `Flash resumed remote_request=` in the
+    D debug log to the producer request ID. Every 128 incoming tickets the
+    D worker logs cumulative counts, including ready transfers, resumed
+    requests, skipped encoder rows and fallback reasons. The snapshot can
+    include in-flight tickets. Compare greedy outputs against both local
+    full prefill and zero-slot bounded replay. The earliest queries of a
+    replay can see less history than on a cold producer. Test warm prefixes
+    and mixed decode batches as well. If slots are exhausted, the
     ticket is absent or stale, the optional read fails, or the replay
     interval spans multiple D steps, D keeps the original replay path.
     A failed global KV read still follows the connector's normal error handling.

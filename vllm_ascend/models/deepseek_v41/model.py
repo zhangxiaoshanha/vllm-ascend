@@ -1440,6 +1440,94 @@ class DeepseekV41DecoderLayer(nn.Module):
         return hidden_states, ffn_mixes.pre
 
 
+def run_backbone_layers(
+    model,
+    hidden_states,
+    pre_mix,
+    positions,
+    input_ids,
+    lookups,
+    token_mask,
+    *,
+    start,
+    layer_end,
+    fusion_end,
+    aux_hidden_states,
+    aux_layers=(),
+    engram_pending=None,
+    engram_mask_ready_event=None,
+    engram_graph_events=False,
+):
+    """Run a contiguous layer range. Encoder continuations stop fusion at L19."""
+    full_num_tokens = positions.shape[0]
+    use_sequence_parallel = getattr(model, "use_sequence_parallel", False)
+    last_layer = None
+    image_token_mask = prepare_mega_gate_image_mask(input_ids, model.config) if input_ids is not None else None
+    mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
+    for layer in islice(model.layers, start, layer_end):
+        if model.decoder_replay_layers is not None and layer.layer_idx == model.decoder_replay_start:
+            assert model.decoder_replay_layer_name is not None
+            num_late_aux = sum(
+                model.decoder_replay_start <= layer_idx < model.end_layer for layer_idx in model.aux_hidden_state_layers
+            )
+            replay_outputs = torch.ops.vllm.dsv41_decoder_replay_forward(
+                hidden_states,
+                pre_mix,
+                positions,
+                input_ids,
+                num_late_aux,
+                model.decoder_replay_layer_name,
+                image_token_mask,
+            )
+            hidden_states, pre_mix, *late_aux = replay_outputs
+            aux_hidden_states.extend(late_aux)
+            last_layer = model.layers[model.end_layer - 1]
+            break
+        last_layer = layer
+        # Checkpoint IDs are zero-based. Capture the residual entering
+        # the selected layer, before its Engram and attention updates.
+        if layer.layer_idx in aux_layers:
+            aux_hidden_state = hidden_states.mean(dim=1)
+            if use_sequence_parallel:
+                aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
+            aux_hidden_states.append(aux_hidden_state)
+        if layer.engram is not None and token_mask.numel():
+            # Without SP the earlier mask slices are views. Delay the wait
+            # until the first actual consumer so early layers can overlap
+            # hash/lookup production, rather than blocking at graph entry.
+            if engram_mask_ready_event is not None:
+                AscendParallelEngramEmbedding.wait_lookup(engram_mask_ready_event, external=engram_graph_events)
+                engram_mask_ready_event = None
+            if engram_pending is not None and layer.layer_idx in engram_pending:
+                AscendParallelEngramEmbedding.wait_lookup(
+                    engram_pending[layer.layer_idx],
+                    external=engram_graph_events,
+                )
+            n = hidden_states.shape[0]
+            # Graph captures keep lookup buffers at static capacity; the
+            # model's actual token dimension remains scheduler-dynamic.
+            # SP can copy rows, so shard only after this table is ready.
+            lookup = lookups[layer.layer_idx]
+            if use_sequence_parallel:
+                lookup = sp_shard(lookup)
+            active_mask = token_mask[:n]
+            if isinstance(lookup, tuple):
+                hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
+            else:
+                hidden_states[:n] = layer.engram(
+                    hidden_states[:n],
+                    lookup[:n],
+                    active_mask,
+                    model.engram_rotation if model.engram_rotated else None,
+                )
+        next_idx = layer.layer_idx + 1
+        next_layer = model.layers[next_idx] if next_idx < fusion_end else None
+        hidden_states, pre_mix = layer(
+            positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
+        )
+    return hidden_states, pre_mix, last_layer
+
+
 @support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0})
 class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     """V4.1 backbone with delayed HC collapse and shared attention state."""
@@ -2525,15 +2613,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
             pre_mix[:, 0] = 1.0
-        last_layer = None
-        image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
-        mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         layer_end = DSV41_ENCODER_ONLY_BOUNDARY_LAYER if encoder_only_prefill else self.end_layer
         fusion_end = layer_end if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
         aux_layers = () if encoder_only_prefill else self.aux_hidden_state_layers
         start = self.start_layer
-        if self.encoder_stage_name is not None:
+        # Compiled and breakable PIECEWISE graphs must always retain the
+        # dynamic op, even when captured without a live handoff. Eager misses
+        # and native FULL decode can run the original loop with no copy or
+        # extra Engram waits. FULL never admits a handoff.
+        if self.encoder_stage_name is not None and (
+            torch.compiler.is_compiling()
+            or self.encoder_stage.step is not None
+            or (
+                is_forward_context_available()
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            )
+        ):
             if 0 in aux_layers:
                 aux_hidden_states.append(hidden_states.mean(dim=1))
             if engram_mask_ready_event is not None:
@@ -2562,68 +2658,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
             hidden_states, pre_mix = output, mix_out
             start = DSV41_ENCODER_ONLY_BOUNDARY_LAYER
-        for layer in islice(self.layers, start, layer_end):
-            if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
-                assert self.decoder_replay_layer_name is not None
-                num_late_aux = sum(
-                    self.decoder_replay_start <= layer_idx < self.end_layer
-                    for layer_idx in self.aux_hidden_state_layers
-                )
-                replay_outputs = torch.ops.vllm.dsv41_decoder_replay_forward(
-                    hidden_states,
-                    pre_mix,
-                    positions,
-                    input_ids,
-                    num_late_aux,
-                    self.decoder_replay_layer_name,
-                    image_token_mask,
-                )
-                hidden_states, pre_mix, *late_aux = replay_outputs
-                aux_hidden_states.extend(late_aux)
-                last_layer = self.layers[self.end_layer - 1]
-                break
-            last_layer = layer
-            # Checkpoint IDs are zero-based. Capture the residual entering
-            # the selected layer, before its Engram and attention updates.
-            if layer.layer_idx in aux_layers:
-                aux_hidden_state = hidden_states.mean(dim=1)
-                if use_sequence_parallel:
-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
-                aux_hidden_states.append(aux_hidden_state)
-            if layer.engram is not None and token_mask.numel():
-                # Without SP the earlier mask slices are views. Delay the wait
-                # until the first actual consumer so early layers can overlap
-                # hash/lookup production, rather than blocking at graph entry.
-                if engram_mask_ready_event is not None:
-                    AscendParallelEngramEmbedding.wait_lookup(engram_mask_ready_event, external=engram_graph_events)
-                    engram_mask_ready_event = None
-                if engram_pending is not None and layer.layer_idx in engram_pending:
-                    AscendParallelEngramEmbedding.wait_lookup(
-                        engram_pending[layer.layer_idx],
-                        external=engram_graph_events,
-                    )
-                n = hidden_states.shape[0]
-                # Graph captures keep lookup buffers at static capacity; the
-                # model's actual token dimension remains scheduler-dynamic.
-                # SP can copy rows, so shard only after this table is ready.
-                lookup = lookups[layer.layer_idx]
-                if use_sequence_parallel:
-                    lookup = sp_shard(lookup)
-                active_mask = token_mask[:n]
-                if isinstance(lookup, tuple):
-                    hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
-                else:
-                    hidden_states[:n] = layer.engram(
-                        hidden_states[:n],
-                        lookup[:n],
-                        active_mask,
-                        self.engram_rotation if self.engram_rotated else None,
-                    )
-            next_idx = layer.layer_idx + 1
-            next_layer = self.layers[next_idx] if next_idx < fusion_end else None
-            hidden_states, pre_mix = layer(
-                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
-            )
+        hidden_states, pre_mix, last_layer = run_backbone_layers(
+            self,
+            hidden_states,
+            pre_mix,
+            positions,
+            input_ids,
+            lookups,
+            token_mask,
+            start=start,
+            layer_end=layer_end,
+            fusion_end=fusion_end,
+            aux_layers=aux_layers,
+            aux_hidden_states=aux_hidden_states,
+            engram_pending=engram_pending,
+            engram_mask_ready_event=engram_mask_ready_event,
+            engram_graph_events=engram_graph_events,
+        )
         self.shared_attention_state.reset()
         # The loop stops before L20 in encoder-only prefill because L20 has no MoE.
         # L20 uses L19's output to prepare the attention input and writes KV

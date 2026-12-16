@@ -204,6 +204,9 @@ def _distributed_replay_worker(rank, init_method):
                 assert gathered.numel() == width * DP_SIZE * PCP_SIZE
                 dist.monitored_barrier(timeout=timedelta(seconds=30))
         # Reuse the same four Gloo workers as a single DP group without PCP.
+        from vllm.distributed.kv_transfer import kv_transfer_state
+        from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
         from vllm_ascend.models.deepseek_v41 import encoder_stage
 
         with pytest.MonkeyPatch.context() as patch:
@@ -214,6 +217,51 @@ def _distributed_replay_worker(rank, init_method):
                 active, counts = encoder_stage.coordinate_width(dist.get_world_size(), rank == owner, rank + 1)
                 assert active == (owner is not None)
                 assert counts.tolist() == [1, 2, 3, 4]
+
+            # Reproduce Core's runtime _dummy_run. Merely calling coordinate_width
+            # on every rank misses an early exit when the connector is disabled.
+            patch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", None)
+            connector = ActiveKVConnector.__new__(ActiveKVConnector)
+            pool = SimpleNamespace(ready={}, retire=lambda slots: None, plan_restore=lambda *args: [])
+            connector.kv_connector = SimpleNamespace(connector_worker=SimpleNamespace(encoder_pool=pool))
+            config.parallel_config.data_parallel_size = dist.get_world_size()
+            stage = encoder_stage.EncoderStage(SimpleNamespace(_encoder_only_prefill=False), config)
+            patch.setattr(encoder_stage, "get_mrv2_in_profile_run", lambda: False)
+            patch.setattr(stage, "_early_metadata", lambda *args: {})
+            for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+                for owner in (None, 0, 3):
+                    idle = rank not in (0, owner)
+                    connector.set_disabled(idle)
+                    assert encoder_stage.has_kv_transfer_group() != idle
+                    batch = SimpleNamespace(
+                        is_dummy=idle,
+                        num_tokens_after_padding=192,
+                        num_tokens=184,
+                        num_reqs=1,
+                        positions=torch.arange(192),
+                        query_start_loc_np=np.array([0, 184]),
+                        req_ids=["new"],
+                        num_scheduled_tokens=np.array([184]),
+                        is_prefilling_np=[True],
+                        idx_mapping_np=[0],
+                        prefill_len_np=[43000],
+                        num_computed_prefill_tokens_np=[42816],
+                        num_draft_tokens_per_req=None,
+                    )
+                    pool.block = 64
+                    pool.ready = {"new": (0, 43000)} if rank == owner and mode != CUDAGraphMode.FULL else {}
+                    stage.prepare(batch, mode, (), None, [], None, np.array([42816]))
+                    if owner is None or mode == CUDAGraphMode.FULL:
+                        assert stage.step is None
+                    else:
+                        expected = [192] * dist.get_world_size()
+                        expected[owner] = 1
+                        assert stage.step.counts.tolist() == expected
+                        assert stage.step.dummy == (rank == owner)
+                        assert bool(stage.step.slots) == (rank == owner)
+                    stage.finish()
+                    assert stage.step is None
+                    dist.monitored_barrier(timeout=timedelta(seconds=30))
     finally:
         dist.destroy_process_group()
 

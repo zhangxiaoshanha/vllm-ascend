@@ -33,10 +33,9 @@ def encoder_only_model(monkeypatch):
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
 
     class Layer(nn.Module):
-        engram = None
-
         def __init__(self, index, calls, writes, encoder_only):
             super().__init__()
+            self.engram = None
             self.layer_idx = index
             self.calls = calls
             self.writes = writes
@@ -254,6 +253,93 @@ def test_local_l19_roundtrip_matches_full_forward_and_aux(encoder_only_model, mo
     torch.testing.assert_close(aux, expected_aux)
     d.finish()
     consumer.calls.clear()
+    # A no-hit eager step must not touch the custom op. This also checks
+    # that mutable handoff state is cleared after the previous step.
+    monkeypatch.setattr(torch.ops.vllm, "dsv41_encoder_stage", Mock(side_effect=AssertionError("unexpected op")))
     again, _ = consumer.model(**kwargs)
     assert consumer.calls[:20] == list(range(20))
     torch.testing.assert_close(again, expected)
+
+
+@pytest.mark.parametrize(
+    "mode,compiling,expected", [("NONE", False, 0), ("FULL", False, 0), ("PIECEWISE", False, 1), ("NONE", True, 1)]
+)
+def test_no_hit_uses_original_loop_except_dynamic_graph_boundaries(
+    encoder_only_model, monkeypatch, mode, compiling, expected
+):
+    from vllm_ascend.models.deepseek_v41 import encoder_stage as stage
+
+    f = encoder_only_model(encoder_only=False)
+    backbone = f.model.model
+    backbone.aux_hidden_state_layers = (0, 20, 39)
+    backbone.encoder_stage_name = "stage"
+    backbone.encoder_stage = stage.EncoderStage(
+        backbone, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4))
+    )
+    context = SimpleNamespace(
+        no_compile_layers={"stage": backbone.encoder_stage},
+        cudagraph_runtime_mode=getattr(model_mod.CUDAGraphMode, mode),
+    )
+    monkeypatch.setattr(stage, "get_forward_context", lambda: context)
+    monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    op = Mock(wraps=stage.encoder_stage)
+    monkeypatch.setattr(torch.ops.vllm, "dsv41_encoder_stage", op)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    hidden, aux = f.model(
+        input_ids=torch.arange(4),
+        positions=torch.arange(4),
+        inputs_embeds=torch.zeros(4, 16),
+        engram_lookups={},
+        engram_mask=torch.empty(0, dtype=torch.bool),
+    )
+    assert op.call_count == expected
+    assert f.calls == [*range(21), "write_kv", *range(21, 40)]
+    assert hidden.eq(40).all() and [a[0, 0].item() for a in aux] == [0, 20, 39]
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_shared_layer_loop_maps_engram_by_checkpoint_id(encoder_only_model, monkeypatch, packed):
+    from vllm_ascend.models.deepseek_v41 import encoder_stage as stage
+
+    f = encoder_only_model(encoder_only=False)
+    model = f.model.model
+    model.config.engram_layer_ids = (14, 1)
+    model._engram_use_packed_wkv = packed
+    model.engram_rotated = False
+    model.aux_hidden_state_layers = ()
+    model.encoder_stage = stage.EncoderStage(model, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)))
+    lookups = {}
+
+    class Gate(nn.Module):
+        def __init__(self, i):
+            super().__init__()
+            self.i = i
+
+        def forward(self, h, lookup, mask, rotation):
+            k = lookup[0] if packed else lookup
+            assert k.shape[0] == h.shape[0] and k.eq(self.i).all()
+            if packed:
+                assert lookup[1].eq(-self.i).all()
+            return h + k[:, None, None]
+
+    for i in model.config.engram_layer_ids:
+        model.layers[i].engram = Gate(i)
+        key = torch.full((8,), i)
+        lookups[i] = (key, -key) if packed else key
+    context = SimpleNamespace(
+        no_compile_layers={"stage": model.encoder_stage}, cudagraph_runtime_mode=model_mod.CUDAGraphMode.PIECEWISE
+    )
+    monkeypatch.setattr(stage, "get_forward_context", lambda: context)
+    monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.ops.vllm, "dsv41_encoder_stage", stage.encoder_stage)
+    kwargs = dict(
+        input_ids=torch.arange(4),
+        positions=torch.arange(4),
+        inputs_embeds=torch.zeros(4, 16),
+        engram_lookups=lookups,
+        engram_mask=torch.ones(8, dtype=torch.bool),
+    )
+    full = f.model(**kwargs)
+    model.encoder_stage_name = "stage"
+    actual = f.model(**kwargs)
+    assert actual.eq(55).all() and torch.equal(full, actual)

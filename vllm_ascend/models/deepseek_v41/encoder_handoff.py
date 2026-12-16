@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -103,6 +104,8 @@ class EncoderPool:
         self.pending: dict[str, Any] = {}
         self.ready: dict[str, tuple[int, int]] = {}
         self.cancelled: set[str] = set()
+        self.remote_ids: dict[int, str] = {}
+        self.stats: Counter[str] = Counter()
         self.retired: dict[int, Any] = {}
         self.stride, slices = self._layout(block)
         alignment = ALIGNMENT if device.type != "cpu" else 1
@@ -155,6 +158,7 @@ class EncoderPool:
         return self.storage.data_ptr(), self.stride, self.count
 
     def reserve(self, key, req) -> None:
+        self.stats["tickets"] += 1
         # Slot ownership changes on the runner thread only. The transfer
         # executor just fills the reserved bytes and sets encoder_received.
         for slot, event in list(self.retired.items()):
@@ -162,31 +166,42 @@ class EncoderPool:
                 self.available.append(slot)
                 del self.retired[slot]
         if key in self.pending or key in self.ready:
+            self.stats["duplicate"] += 1
             self.cancel(key)
             return
         if self.available:
             req.encoder_target = self.available.pop()
             self.pending[key] = req
+        else:
+            self.stats["capacity"] += 1
 
     def complete(self, key: str, failed: bool) -> None:
         req = self.pending.pop(key, None)
         if req is None:
             return
         if failed or key in self.cancelled or not req.encoder_received:
+            self.stats["kv_error" if failed else "cancelled" if key in self.cancelled else "read_miss"] += 1
             self.available.append(req.encoder_target)
         else:
+            self.stats["ready"] += 1
+            self.remote_ids[req.encoder_target] = req.remote_request_id
             self.ready[key] = req.encoder_target, req.local_num_prompt_tokens
         self.cancelled.discard(key)
 
-    def cancel(self, key: str) -> None:
+    def cancel(self, key: str, reason: str = "cancelled") -> None:
         if key in self.pending:
             self.cancelled.add(key)
         elif key in self.ready:
-            self.available.append(self.ready.pop(key)[0])
+            slot = self.ready.pop(key)[0]
+            self.stats[reason] += 1
+            self.remote_ids.pop(slot, None)
+            self.available.append(slot)
 
     def retire(self, slots: list[int]) -> None:
         # An asynchronous runner can enqueue the next READ before the L20
         # gather on this stream completes. Never recycle a live destination.
+        for slot in slots:
+            self.remote_ids.pop(slot, None)
         if self.storage.device.type == "cpu":
             self.available.extend(slots)
         elif slots:
@@ -241,9 +256,7 @@ class EncoderPool:
                     raise ValueError(f"Unexpected {field} cache layout for {name}: {tensor.shape}, {tensor.dtype}")
                 self.planes.append(Plane(group_id, tensor, field, ratio))
 
-    def copy_window(self, slot: int, length: int, tables, request: int, *, restore: bool) -> None:
-        # Build absolute addresses on device, including the partial last page.
-        addresses = {}
+    def _active_planes(self, length):
         offsets = {}
         for plane in self.planes:
             ratio = plane.ratio
@@ -253,9 +266,69 @@ class EncoderPool:
                 continue
             index = offsets.get(plane.name, 0)
             offsets[plane.name] = index + 1
-            key = (plane.group, ratio)
+            yield plane, index
+
+    def plan_restore(self, slot: int, length: int, block_ids):
+        """Validate every destination before writing any plane.
+
+        MRV2 sends the full CPU block list on admission and on resume. Use
+        those exact page IDs for D to avoid a device-to-host synchronization.
+        """
+        copies = []
+        for plane, index in self._active_planes(length):
+            if block_ids is None or plane.group >= len(block_ids):
+                return None
+            pages = block_ids[plane.group]
+            ratio = plane.ratio
+            if ratio == 0:
+                # The C2 ring has exactly one page per request.
+                page, row, count = 0, (length - 1) % 32, 1
+            else:
+                tokens = WINDOW if ratio == 1 else length % self.block
+                page, offset = divmod(length - tokens, self.block)
+                row, count = offset // ratio, tokens // ratio
+            source = self.views[plane.name][slot, index]
+            start = 0
+            seen = set()
+            while start < count:
+                if page >= len(pages):
+                    return None
+                block_id = int(pages[page])
+                if not 0 < block_id < plane.cache.shape[0] or block_id in seen:
+                    return None
+                seen.add(block_id)
+                size = min(count - start, plane.cache.shape[1] - row)
+                copies.append((plane.cache[block_id, row : row + size], source[start : start + size]))
+                start += size
+                page += 1
+                row = 0
+        return copies
+
+    def copy_window(self, slot: int, length: int, tables, request: int, *, restore: bool):
+        if restore:
+            # Standalone callers supply the original page tables. The runner
+            # builds its plan before coordinating lengths across replicas.
+            copies = self.plan_restore(slot, length, [table[request] for table in tables])
+            if copies is None:
+                return False
+            for dst, src in copies:
+                dst.copy_(src)
+            return True
+
+        # P may have accumulated blocks over many chunks. Validate its live
+        # tables on device and suppress publication if a required page is null.
+        addresses = {}
+        validity = []
+        for plane, index in self._active_planes(length):
+            ratio = plane.ratio
+            key = (plane.group, ratio, plane.cache.shape[0])
             if key not in addresses:
+                if plane.group >= len(tables) or request >= tables[plane.group].shape[0]:
+                    return self.storage.new_zeros((), dtype=torch.bool)
                 table = tables[plane.group][request]
+                required = 1 if not ratio else (length - 1) // self.block + 1
+                if table.numel() < required:
+                    return self.storage.new_zeros((), dtype=torch.bool)
                 if not ratio:
                     blocks = table[:1].long()
                     rows = torch.full_like(blocks, (length - 1) % 32)
@@ -265,13 +338,12 @@ class EncoderPool:
                     size = self.block // ratio
                     blocks = table.index_select(0, positions // size).long()
                     rows = positions % size
-                addresses[key] = blocks, rows
+                validity.append(((blocks > 0) & (blocks < plane.cache.shape[0])).all())
+                addresses[key] = blocks.clamp(0, plane.cache.shape[0] - 1), rows
             blocks, rows = addresses[key]
             target = self.views[plane.name][slot, index, : rows.numel()]
-            if restore:
-                plane.cache[blocks, rows] = target
-            else:
-                target.copy_(plane.cache[blocks, rows])
+            target.copy_(plane.cache[blocks, rows])
+        return torch.stack(validity).all() if validity else None
 
     def capture(self, ticket: Ticket, start: int, states: torch.Tensor, mix: torch.Tensor, tables, request: int):
         """Append the chunk's overlap with the complete replay interval in prompt order."""
@@ -282,7 +354,9 @@ class EncoderPool:
             return
         first = max(start, floor)
         if first == floor:
-            self.storage[slot, : self.wire_bytes(length)].zero_()
+            # Chunks overwrite every transmitted state row before the tags
+            # become valid. Only the fixed region has unused padding/planes.
+            self.storage[slot, : self.states_offset].zero_()
             self.progress[slot] = generation, floor
         if self.progress.get(slot) != (generation, first) or end > length:
             self.progress.pop(slot, None)
@@ -293,12 +367,15 @@ class EncoderPool:
         self.views["mix"][slot, dest].copy_(mix[first - start :])
         self.progress[slot] = generation, end
         if end == length:
-            self.copy_window(slot, length, tables, request, restore=False)
+            valid = self.copy_window(slot, length, tables, request, restore=False)
             # Publication follows all payload copies on the model stream. The cache-only
             # output event orders publication before the scheduler can expose the ticket.
             tag = torch.tensor(list(bytes.fromhex(generation)), dtype=torch.uint8, device="cpu")
-            self.views["tag"][slot].copy_(tag, non_blocking=True)
-            self.end_tag(slot, length).copy_(tag, non_blocking=True)
+            tag = tag.to(self.storage.device, non_blocking=True)
+            if valid is not None:
+                tag = torch.where(valid, tag, 0)
+            self.views["tag"][slot].copy_(tag)
+            self.end_tag(slot, length).copy_(tag)
             self.progress.pop(slot, None)
 
     def valid(self, slot: int, ticket: Ticket) -> bool:

@@ -38,6 +38,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
     """Produce and consume the zero-output handoff while sharing Pull leases."""
 
     _exports: dict[str, Ticket] | None = None
+    _max_handoff_rows: int = 0
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
         # Validate the layout before the Pull scheduler starts its background threads.
@@ -59,16 +60,76 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
         if slots and self.kv_transfer_config.is_kv_producer:
             self._exports = {}
             self._available = list(range(slots))
+            self._waiting_lengths: dict[str, int] = {}
+        if slots and self.kv_transfer_config.is_kv_consumer:
+            cfg = vllm_config.scheduler_config
+            self._max_handoff_rows = min(
+                cfg.max_num_batched_tokens, getattr(cfg, "max_num_scheduled_tokens", None) or cfg.max_num_batched_tokens
+            )
 
     def _release_export(self, request_id: str) -> None:
-        if self._exports is not None and (ticket := self._exports.pop(request_id, None)) is not None:
+        if self._exports is None:
+            return
+        self._waiting_lengths.pop(request_id, None)
+        if (ticket := self._exports.pop(request_id, None)) is not None:
             self._available.append(ticket.slot)
+
+    def _schedule_exports(self, output, meta):
+        assert self._exports is not None
+        for key in (output.preempted_req_ids or set()) | output.finished_req_ids:
+            if key not in self._reqs_need_send:
+                self._release_export(key)
+        # A resumed request arrives as new with its full token history.
+        for req in output.scheduled_new_reqs:
+            if req.req_id in self._reqs_need_send:
+                continue
+            self._release_export(req.req_id)
+            length = len(req.prompt_token_ids or ())
+            if length > 2 * WINDOW:
+                self._waiting_lengths[req.req_id] = length
+                self._try_export(req.req_id, req.num_computed_tokens, output.num_scheduled_tokens)
+        if self._waiting_lengths:
+            cached = output.scheduled_cached_reqs
+            for key, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+                if key in self._waiting_lengths:
+                    self._try_export(key, start, output.num_scheduled_tokens)
+        for key in output.num_scheduled_tokens:
+            ticket = self._exports.get(key)
+            if ticket is not None:
+                bound = ticket.for_request(self.engine_id, key)
+                meta.encoder_exports[key] = (bound.slot, bound.generation, bound.length)
+
+    def _try_export(self, key, start, scheduled):
+        length = self._waiting_lengths[key]
+        floor = length - replay_rows(length, self._handoff_block_size)
+        if start + scheduled[key] <= floor:
+            return
+        # A missed first overlap cannot be recovered by a subsequent chunk.
+        del self._waiting_lengths[key]
+        if start > floor or not self._available:
+            logger.debug("Flash export skipped request=%s reason=%s", key, "prefix" if start > floor else "capacity")
+            return
+        assert self._exports is not None
+        self._exports[key] = Ticket(self._available.pop(), uuid4().hex, length)
+
+    def _incoming_ticket(self, req, external):
+        params = req.kv_transfer_params or {}
+        if not external or params.get("do_virtual") or params.get("encoder_ticket") is None:
+            return None
+        sampling = getattr(req, "sampling_params", None)
+        # Reject known fallbacks before hashing a long prompt or issuing an
+        # optional READ. The actual step budget is still checked on the worker.
+        if (
+            getattr(sampling, "prompt_logprobs", None) is not None
+            or getattr(sampling, "prompt_logprob_token_ids", None) is not None
+            or replay_rows(req.num_prompt_tokens, self._handoff_block_size) > self._max_handoff_rows
+        ):
+            return None
+        return Ticket.parse(params, req.prompt_token_ids)
 
     def build_connector_meta(self, scheduler_output):
         incoming = {
-            key: Ticket.parse(req.kv_transfer_params, req.prompt_token_ids)
-            for key, (req, *_) in self._reqs_need_recv.items()
-            if (req.kv_transfer_params or {}).get("encoder_ticket") is not None
+            key: self._incoming_ticket(req, external) for key, (req, _, _, external) in self._reqs_need_recv.items()
         }
         meta = super().build_connector_meta(scheduler_output)
         for key, ticket in incoming.items():
@@ -83,26 +144,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
             ):
                 item.encoder_ticket = ticket.slot, ticket.generation
         if self._exports is not None:
-            for request_id in (scheduler_output.preempted_req_ids or set()) | scheduler_output.finished_req_ids:
-                if request_id in self._reqs_need_send:
-                    continue
-                self._release_export(request_id)
-            for req in scheduler_output.scheduled_new_reqs:
-                if req.req_id in self._reqs_need_send:
-                    continue
-                self._release_export(req.req_id)
-                length = len(req.prompt_token_ids or ())
-                if (
-                    self._available
-                    and length > 2 * WINDOW
-                    and req.num_computed_tokens <= length - replay_rows(length, self._handoff_block_size)
-                ):
-                    self._exports[req.req_id] = Ticket(self._available.pop(), uuid4().hex, length)
-            for req_id in scheduler_output.num_scheduled_tokens:
-                ticket = self._exports.get(req_id)
-                if ticket is not None:
-                    bound = ticket.for_request(self.engine_id, req_id)
-                    meta.encoder_exports[req_id] = (bound.slot, bound.generation, bound.length)
+            self._schedule_exports(scheduler_output, meta)
         return meta
 
     def request_finished(self, request, block_ids):
@@ -111,6 +153,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
             self._release_export(request.request_id)
         elif self._exports and handoff is not None and request.request_id in self._exports:
             handoff["encoder_ticket"] = self._exports[request.request_id].encode(handoff, request.prompt_token_ids)
+            logger.debug("Flash ticket issued request=%s", request.request_id)
         return delayed, handoff
 
     def update_connector_output(self, connector_output):
@@ -211,6 +254,12 @@ class DeepseekV41EncoderOnlyPullRecvingThread(MooncakePullRecvingThread):
             req.encoder_received = result >= 0 and pool.valid(
                 req.encoder_target, ticket.for_request(req.remote_engine_id, req.remote_request_id)
             )
+            logger.debug(
+                "Flash read request=%s bytes=%d valid=%s",
+                req.remote_request_id,
+                pool.wire_bytes(ticket.length),
+                req.encoder_received,
+            )
         except Exception as exc:
             logger.warning("Optional encoder read failed, retaining bounded replay: %s", exc)
 
@@ -254,6 +303,8 @@ class DeepseekV41EncoderOnlyPullWorker(MooncakePullConnectorWorker):
             for req_id, req in metadata.requests.items():
                 if req.encoder_ticket is not None and not req.do_virtual:
                     self.encoder_pool.reserve(req_id, req)
+                    if self.encoder_pool.stats["tickets"] % 128 == 0:
+                        logger.info("Flash encoder handoff cumulative worker counts %s", dict(self.encoder_pool.stats))
         super().start_load_kv(metadata)
 
     def get_transfer_results(self):

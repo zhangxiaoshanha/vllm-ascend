@@ -18,7 +18,9 @@ from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool, Ticket
 def scheduler():
     obj = object.__new__(mc.DeepseekV41EncoderOnlyPrefillScheduler)
     obj._handoff_block_size = 64
+    obj._max_handoff_rows = 2048
     obj.engine_id = "P"
+    obj._waiting_lengths = {}
     obj._reqs_need_recv = {}
     obj._reqs_need_send = {}
     obj._reqs_in_batch = set()
@@ -31,10 +33,16 @@ def test_short_hit_pressure_and_preemption_reuse():
     producer._available = [0]
     requests = [
         NS(req_id=key, prompt_token_ids=[1] * length, num_computed_tokens=computed)
-        for key, length, computed in (("short", 256, 0), ("partial", 440, 257), ("first", 384, 256), ("other", 384, 0))
+        for key, length, computed in (
+            ("short", 256, 0),
+            ("partial", 440, 257),
+            ("first", 384, 256),
+            ("other", 384, 256),
+        )
     ]
     output = NS(
         scheduled_new_reqs=requests,
+        scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
         num_scheduled_tokens={req.req_id: 128 for req in requests},
         finished_req_ids=set(),
         preempted_req_ids=None,
@@ -107,14 +115,15 @@ def handoff():
     )
 
 
-def incoming(ticket, external=384, **overrides):
+def incoming(ticket, external=384, *, budget=2048, sampling=None, **overrides):
     d = scheduler()
+    d._max_handoff_rows = budget
     params = handoff()
     tokens = [1] * 384
     params["encoder_ticket"] = ticket.encode(params, tokens)
     params.update(overrides)
     d._reqs_need_recv["req"] = (
-        NS(kv_transfer_params=params, prompt_token_ids=tokens, num_prompt_tokens=384),
+        NS(kv_transfer_params=params, prompt_token_ids=tokens, num_prompt_tokens=384, sampling_params=sampling),
         ([3],),
         ([3],),
         external,
@@ -330,3 +339,49 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows):
     step.merge(torch.full_like(out[:5], -1), torch.zeros_like(mix_out[:5]), out, mix_out)
     assert torch.equal(out[1 : 1 + rows], hidden) and torch.equal(mix_out[1 : 1 + rows], mix)
     assert out[step.early].eq(-1).all() and out[batch.num_tokens :].eq(0).all()
+
+
+def test_delayed_export_uses_actual_overlap_and_never_publishes_a_partial_tail():
+    p = scheduler()
+    p._exports, p._available = {}, [0]
+    new = NS(req_id="long", prompt_token_ids=[1] * 43000, num_computed_tokens=0)
+    out = NS(
+        scheduled_new_reqs=[new],
+        scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
+        num_scheduled_tokens={"long": 4096},
+        preempted_req_ids=None,
+        finished_req_ids=set(),
+    )
+    assert not p.build_connector_meta(out).encoder_exports
+    assert p._available == [0]
+    out.scheduled_new_reqs = []
+    out.scheduled_cached_reqs = NS(req_ids=["long"], num_computed_tokens=[40960])
+    out.num_scheduled_tokens = {"long": 1856}
+    assert not p.build_connector_meta(out).encoder_exports  # ends exactly at 42816
+    assert p._available == [0]
+    out.scheduled_cached_reqs.num_computed_tokens = [42816]
+    out.num_scheduled_tokens = {"long": 100}
+    ticket = p.build_connector_meta(out).encoder_exports["long"]
+    assert not p._available
+    out.scheduled_new_reqs = [NS(req_id="lost", prompt_token_ids=[3] * 43000, num_computed_tokens=42816)]
+    out.scheduled_cached_reqs.num_computed_tokens = [42916]
+    out.num_scheduled_tokens = {"long": 84, "lost": 50}
+    assert p.build_connector_meta(out).encoder_exports == {"long": ticket}
+    out.preempted_req_ids = {"long"}
+    out.scheduled_new_reqs = []
+    out.scheduled_cached_reqs = NS(req_ids=["lost"], num_computed_tokens=[42866])
+    out.num_scheduled_tokens = {"lost": 134}
+    assert not p.build_connector_meta(out).encoder_exports
+    assert not p._waiting_lengths and not p._exports and p._available == [0]
+
+
+def test_skip_read_when_the_consumer_cannot_resume():
+    ticket = Ticket(0, "12" * 16, 384)
+    assert incoming(ticket, budget=128).encoder_ticket
+    for request in (
+        incoming(ticket, budget=0),
+        incoming(ticket, budget=127),
+        incoming(ticket, sampling=NS(prompt_logprobs=0)),
+        incoming(ticket, sampling=NS(prompt_logprob_token_ids=[1])),
+    ):
+        assert request.encoder_ticket is None and request.num_external_tokens == 384

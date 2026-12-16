@@ -35,7 +35,7 @@ def make_pool(block, length, source):
             key = prefix + name
             groups.append(NS(layer_names=[key]))
             # Null leading pages simulate the released SWA history.
-            table = torch.zeros((2, (length + block - 1) // block), dtype=torch.int32)
+            table = torch.zeros((3, (length + block - 1) // block), dtype=torch.int32)
             table[1, -3:] = torch.tensor([2, 1, 3] if source else [1, 3, 2])
             table[1, 0] = 1 if source else 2
             tables.append(table)
@@ -152,7 +152,7 @@ def make_stage(monkeypatch, dp=1, block=64):
     monkeypatch.setattr(stage, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(stage, "get_mrv2_in_profile_run", lambda: False)
     monkeypatch.setattr(stage, "build_attn_metadata", lambda **kwargs: kwargs)
-    model = NS(_encoder_only_prefill=False, local_engram_layer_ids=(), config=NS())
+    model = NS(_encoder_only_prefill=False, local_engram_layer_ids=(), config=NS(), decoder_replay_layers=None)
     cfg = NS(
         scheduler_config=NS(max_num_seqs=4),
         parallel_config=NS(data_parallel_size=dp),
@@ -218,7 +218,9 @@ def test_mixed_stage_retains_decode_and_dspark(monkeypatch, mode):
             assert torch.equal(input_ids, pos + 100)
             return h + 1, m + 2
 
-    adapter.model.layers = [Layer()] * CUT
+    adapter.model.layers = [Layer() for _ in range(CUT)]
+    for i, layer in enumerate(adapter.model.layers):
+        layer.layer_idx = i
     monkeypatch.setattr(adapter, "early_context", lambda *args: nullcontext())
     pool.views["states"].fill_(42)
     pool.views["mix"].fill_(7)
@@ -227,6 +229,7 @@ def test_mixed_stage_retains_decode_and_dspark(monkeypatch, mode):
     mix = torch.zeros(256, 4)
     outputs = [torch.empty_like(t) for t in [hidden, mix]]
     adapter.run(hidden, mix, positions, positions + 100, [], torch.empty(0), *outputs)
+    assert pool.stats["resumed"] == 1 and pool.stats["rows"] == 184
     h, m = outputs
     assert len(calls) == 20 and all(rows == step.early.tolist() for rows in calls)
     assert torch.all(h[1:185] == 42) and torch.all(m[1:185] == 7)
@@ -299,12 +302,12 @@ def test_two_handoffs_around_decode_keep_slot_ownership():
             "mix": torch.tensor([5, 9])[:, None].expand(-1, 255),
         }
     )
-    batch = NS(positions=torch.arange(391), num_reqs=3, query_start_loc_np=np.array([0, 184, 185, 391]))
+    batch = NS(positions=torch.arange(400), num_reqs=3, query_start_loc_np=np.array([0, 184, 185, 391, 400]))
     step = stage.make_step(batch, {0: 1, 2: 0}, pool, None, 1)
-    output, mix = torch.empty(391, dtype=torch.long), torch.empty(391, dtype=torch.long)
+    output, mix = torch.full((400,), -1), torch.full((400,), -1)
     step.merge(torch.tensor([11]), torch.tensor([13]), output, mix)
-    assert output.tolist() == [7] * 184 + [11] + [3] * 206
-    assert mix.tolist() == [9] * 184 + [13] + [5] * 206
+    assert output.tolist() == [7] * 184 + [11] + [3] * 206 + [0] * 9
+    assert mix.tolist() == [9] * 184 + [13] + [5] * 206 + [0] * 9
 
 
 def test_stage_op_graph_schema_has_stable_output_buffers():
@@ -376,3 +379,75 @@ def test_full_replay_state_reaches_cut_and_next_layer(block, length):
 
     reference = two_layers(signal[:, 0, 0])
     assert reference > 0 and two_layers(output[1 : q + 1, 0, 0]) == reference
+
+
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("bad", [0, -1, 4, None])
+def test_restore_rejects_invalid_last_plane_before_any_write(monkeypatch, block, bad):
+    adapter, _ = make_stage(monkeypatch, block=block)
+    batch, replay = batch_for(43000, block)
+    pool, tables = make_pool(block, 43000, False)
+    pool.views["swa"].fill_(9)
+    pool.ready["new"] = (0, 43000)
+    pool.available.clear()
+    ids = [t[1].tolist() for t in tables]
+    last = ids[pool.planes[-1].group]
+    if bad is None:
+        last.pop()
+    else:
+        last[-1] = bad
+    adapter.admitted_blocks["new"] = tuple(ids)
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
+    adapter.prepare(batch, CUDAGraphMode.PIECEWISE, tables, torch.zeros(1, 256), [], None, replay)
+    assert adapter.step is None and pool.available == [0] and not pool.ready
+    assert pool.stats["invalid_destination"] == 1
+    assert all(not plane.cache.any() for plane in pool.planes)
+    adapter.finish()
+    assert not adapter.admitted_blocks
+
+
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("bad", ["null", "short", "missing_group", "missing_row", "out_of_bounds"])
+def test_invalid_source_never_publishes_success(block, bad):
+    length = 43000
+    pool, tables = make_pool(block, length, True)
+    group = pool.planes[-1].group
+    if bad == "short":
+        tables[group] = tables[group][:, :-1]
+    elif bad == "missing_group":
+        tables.pop()
+    elif bad == "missing_row":
+        tables[group] = tables[group][:1]
+    else:
+        tables[group][1, -1] = 0 if bad == "null" else 4
+    ticket = Ticket(0, "cd" * 16, length)
+    width = 128 + length % block
+    pool.capture(
+        ticket,
+        length - width,
+        torch.ones_like(pool.views["states"][0, :width]),
+        torch.ones_like(pool.views["mix"][0, :width]),
+        tables,
+        1,
+    )
+    assert not pool.valid(0, ticket)
+
+
+@pytest.mark.parametrize("block", [64, 128])
+def test_admission_uses_cpu_destinations_and_releases_on_finish(monkeypatch, block):
+    adapter, _ = make_stage(monkeypatch, block=block)
+    pool, tables = make_pool(block, 43000, False)
+    batch, replay = batch_for(43000, block)
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
+    req = NS(encoder_received=True, remote_request_id="prod", local_num_prompt_tokens=43000)
+    pool.reserve("new", req)
+    pool.complete("new", False)
+    assert pool.remote_ids == {0: "prod"} and pool.stats["ready"] == 1
+    pool.views["swa"].fill_(9)
+    adapter.admitted_blocks["new"] = tuple(t[1].tolist() for t in tables)
+    adapter.prepare(batch, CUDAGraphMode.PIECEWISE, tables, torch.zeros(1, 256), [], None, replay)
+    assert adapter.step.slots == {1: 0}
+    assert pool.planes[0].cache[0].count_nonzero().item() == 0
+    assert pool.planes[0].cache.count_nonzero().item() == 128 * 512
+    adapter.finish()
+    assert pool.available == [0] and not pool.remote_ids

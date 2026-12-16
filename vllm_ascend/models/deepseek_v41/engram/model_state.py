@@ -120,6 +120,9 @@ class EngramModelState(AscendModelState):
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
+        if self.encoder_stage is not None and not self.encoder_stage.model._encoder_only_prefill:
+            # NewRequestData contains the complete allocation, even after a remote load.
+            self.encoder_stage.admitted_blocks[new_req_data.req_id] = new_req_data.block_ids
         for state in (self.decoder_replay_state, self.encoder_stage):
             if state is None:
                 continue
@@ -233,7 +236,13 @@ class EngramModelState(AscendModelState):
                 NUM_GROUPS=cacheable_groups.numel(),
                 BLOCK=1024,
             )
-        if self.encoder_stage is not None and not for_capture:
+        # Runtime idle replicas join the real step. A standalone warmup
+        # or graph capture must never introduce a DP collective.
+        if (
+            self.encoder_stage is not None
+            and not for_capture
+            and (not input_batch.is_dummy or self.is_runtime_idle_dp_run)
+        ):
             # Only the early layers compact. L20+ keeps the original replay floor,
             # slots, padding and (where enabled) independent decoder replay plan.
             self.encoder_stage.prepare(

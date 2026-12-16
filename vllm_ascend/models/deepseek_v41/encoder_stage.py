@@ -27,7 +27,7 @@ from .encoder_handoff import CUT, EncoderPool, replay_rows
 
 @dataclass
 class EncoderStep:
-    pool: EncoderPool
+    pool: EncoderPool | None
     slots: dict[int, int]
     early: torch.Tensor
     offsets: np.ndarray
@@ -38,11 +38,15 @@ class EncoderStep:
     def merge(self, hidden, mix, output, mix_out):
         # Only L0-L19 are compacted. Put every row back at its original
         # scheduler index before any L20 consumer (including replay and DSpark).
-        output.zero_()
-        mix_out.zero_()
+        # Every scheduled row is filled exactly once by the two disjoint
+        # sets below. Only graph padding needs initialization.
+        end = int(self.offsets[-1])
+        output[end:].zero_()
+        mix_out[end:].zero_()
         if self.early.numel() and not self.dummy:
             output.index_copy_(0, self.early, hidden)
             mix_out.index_copy_(0, self.early, mix)
+        assert self.pool is not None
         for row, slot in self.slots.items():
             begin, end = self.offsets[row : row + 2]
             count = int(end - begin)
@@ -69,11 +73,15 @@ def coordinate_width(dp_size, chosen, early_width):
 def make_step(batch, slots, pool, counts, dp_size):
     device = batch.positions.device
     offsets = batch.query_start_loc_np
+    if not slots:
+        # Only the cross-rank counts change on an untrimmed peer.
+        return EncoderStep(pool, slots, batch.positions[:0], offsets, counts)
+    if len(offsets) > batch.num_reqs + 1:
+        offsets = offsets[: batch.num_reqs + 1]
     retained = []
-    if slots:
-        for row in range(batch.num_reqs):
-            if row not in slots:
-                retained.extend(range(offsets[row], offsets[row + 1]))
+    for row in range(batch.num_reqs):
+        if row not in slots:
+            retained.extend(range(offsets[row], offsets[row + 1]))
     dummy = bool(slots) and not retained and dp_size > 1
     # One masked, non-writing query keeps empty EP ranks in the collectives.
     early = torch.tensor([0] if dummy else retained, dtype=torch.long, device="cpu").to(device, non_blocking=True)
@@ -87,20 +95,25 @@ def select_slots(batch, pool, replay, keeps_rows):
             continue
         slot, length = pool.ready[key]
         start = length - replay_rows(length, pool.block)
-        if (
-            batch.is_prefilling_np[row]
-            and not keeps_rows[batch.idx_mapping_np[row]]
-            and batch.prefill_len_np[row] == length
-            and batch.num_computed_prefill_tokens_np[row] == replay[row] == start
-            and batch.query_start_loc_np[row + 1] - batch.query_start_loc_np[row] == length - start
-            and batch.num_tokens == batch.query_start_loc_np[batch.num_reqs]
-            and getattr(batch, "num_admitted_draft_tokens", None) is None
-            and (batch.num_draft_tokens_per_req is None or batch.num_draft_tokens_per_req[row] == 0)
+        if not batch.is_prefilling_np[row] or batch.prefill_len_np[row] != length:
+            reason = "stale"
+        elif keeps_rows[batch.idx_mapping_np[row]]:
+            reason = "prompt_scores"
+        elif not (batch.num_computed_prefill_tokens_np[row] == replay[row] == start):
+            reason = "floor"
+        elif batch.query_start_loc_np[row + 1] - batch.query_start_loc_np[row] != length - start:
+            reason = "split"
+        elif (
+            batch.num_tokens != batch.query_start_loc_np[batch.num_reqs]
+            or getattr(batch, "num_admitted_draft_tokens", None) is not None
+            or (batch.num_draft_tokens_per_req is not None and batch.num_draft_tokens_per_req[row] != 0)
         ):
-            selected[row] = slot
+            reason = "draft_layout"
         else:
-            # A split first step must replay all of its chunks normally.
-            pool.cancel(key)
+            selected[row] = slot
+            continue
+        pool.cancel(key, reason)
+        logger.debug("Flash fallback request=%s reason=%s", key, reason)
     return selected
 
 
@@ -111,13 +124,16 @@ class EncoderStage:
         self.step: EncoderStep | None = None
         self.export = None
         self.early_groups = None
+        self.admitted_blocks: dict[str, tuple[list[int], ...]] = {}
         self.keeps_rows = np.zeros(config.scheduler_config.max_num_seqs, dtype=np.bool_)
 
     def finish(self):
-        if self.step is not None:
+        if self.step is not None and self.step.slots:
+            assert self.step.pool is not None
             self.step.pool.retire(list(self.step.slots.values()))
         self.step = None
         self.export = None
+        self.admitted_blocks.clear()
 
     def capture(self, hidden, mix):
         if self.export is not None:
@@ -126,22 +142,33 @@ class EncoderStage:
             pool.capture_batch(meta.encoder_exports, batch, tables, hidden, mix)
 
     def prepare(self, batch, mode, tables, slots, groups, cache_config, replay):
-        if not has_kv_transfer_group() or get_mrv2_in_profile_run():
+        if get_mrv2_in_profile_run():
             return
-        pool = get_kv_transfer_group().connector_worker.encoder_pool
-        if pool is None:
-            return
+        # Core disables the connector during runtime idle DP forwards. Such
+        # ranks still dispatch MoE and must join the same width collective.
+        pool = get_kv_transfer_group().connector_worker.encoder_pool if has_kv_transfer_group() else None
         if self.model._encoder_only_prefill:
-            if not batch.is_dummy:
+            if pool is not None and not batch.is_dummy:
                 self.export = pool, batch, tables
             return
         if mode == CUDAGraphMode.FULL:
             # A one-token chunk may have been admitted as a decode.
-            if not batch.is_dummy and pool.ready:
+            if not batch.is_dummy and pool is not None and pool.ready:
                 for key in batch.req_ids[: batch.num_reqs]:
-                    pool.cancel(key)
+                    pool.cancel(key, "full")
             return
-        chosen = select_slots(batch, pool, replay, self.keeps_rows) if not batch.is_dummy and pool.ready else {}
+        chosen = {}
+        copies = []
+        if not batch.is_dummy and pool is not None and pool.ready:
+            for row, slot in select_slots(batch, pool, replay, self.keeps_rows).items():
+                key = batch.req_ids[row]
+                plan = pool.plan_restore(slot, int(batch.prefill_len_np[row]), self.admitted_blocks.get(key))
+                if plan is None:
+                    pool.cancel(key, "invalid_destination")
+                    logger.debug("Flash fallback request=%s reason=invalid_destination", key)
+                    continue
+                chosen[row] = slot
+                copies.extend(plan)
         dp_size = self.config.parallel_config.data_parallel_size
         early_width = batch.num_tokens_after_padding
         if chosen:
@@ -153,8 +180,9 @@ class EncoderStage:
         step = self.step = make_step(batch, chosen, pool, counts, dp_size)
         if not chosen:
             return
+        assert pool is not None
         logger.debug(
-            "Flash resumed %d/%d requests at L20, early rows=%d, original rows=%d, padded rows=%d",
+            "Flash selected %d/%d requests for L20, early rows=%d, original rows=%d, padded rows=%d",
             len(chosen),
             batch.num_reqs,
             0 if step.dummy else step.early.numel(),
@@ -165,8 +193,8 @@ class EncoderStage:
             pool.ready.pop(batch.req_ids[row])
         if step.early.numel():
             step.metadata = self._early_metadata(batch, tables, slots, groups, cache_config, replay, step)
-        for row, slot in chosen.items():
-            pool.copy_window(slot, int(batch.prefill_len_np[row]), tables, row, restore=True)
+        for dst, src in copies:
+            dst.copy_(src)
 
     def _early_metadata(self, batch, tables, slots, groups, cache_config, replay, step):
         # The two calls must not reuse builder-owned SMLA or C2 workspaces.
@@ -261,7 +289,7 @@ class EncoderStage:
                 mask.copy_(saved)
 
     def run(self, hidden, mix, positions, ids, lookups, mask, output, mix_out):
-        from .model import DecoderMHCState, prepare_mega_gate_image_mask
+        from .model import run_backbone_layers
 
         step = self.step
         compact = step is not None and bool(step.slots)
@@ -275,33 +303,27 @@ class EncoderStage:
                 lookups = [x.index_select(0, step.early) for x in lookups]
         if hidden.shape[0]:
             with self.early_context(step, hidden.shape[0]) if step is not None else nullcontext():
-                mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(ids, self.model.config))
-                packed = getattr(self.model, "_engram_use_packed_wkv", False)
-                it = iter(lookups)
-                for index in range(CUT):
-                    layer = self.model.layers[index]
-                    if layer.engram is not None and mask.numel():
-                        lookup = next(it)
-                        if packed:
-                            hidden = layer.engram(hidden, (lookup, next(it)), mask, None)
-                        else:
-                            hidden = layer.engram(
-                                hidden,
-                                lookup,
-                                mask,
-                                self.model.engram_rotation if self.model.engram_rotated else None,
-                            )
-                    # Never fuse across the transfer boundary. The early batch
-                    # can have a different size from the L20 input.
-                    hidden, mix = layer(
-                        positions,
-                        hidden,
-                        mix,
-                        None,
-                        input_ids=ids,
-                        next_layer=self.model.layers[index + 1] if index + 1 < CUT else None,
-                        mhc_state=mhc_state,
-                    )
+                # Reconstruct lookup ownership by checkpoint ID, including
+                # configurations whose Engram layers are not sorted.
+                by_layer = {}
+                if mask.numel():
+                    it = iter(lookups)
+                    packed = getattr(self.model, "_engram_use_packed_wkv", False)
+                    for index in self.model.local_engram_layer_ids:
+                        by_layer[index] = (next(it), next(it)) if packed else next(it)
+                hidden, mix, _ = run_backbone_layers(
+                    self.model,
+                    hidden,
+                    mix,
+                    positions,
+                    ids,
+                    by_layer,
+                    mask,
+                    start=0,
+                    layer_end=CUT,
+                    fusion_end=CUT,
+                    aux_hidden_states=[],
+                )
         elif is_forward_context_available():
             outer = get_forward_context()
             if outer.all_moe_layers:
@@ -312,6 +334,12 @@ class EncoderStage:
                     outer.moe_layer_index += 1
         if compact:
             step.merge(hidden, mix, output, mix_out)
+            assert step.pool is not None
+            for row, slot in step.slots.items():
+                rows = int(step.offsets[row + 1] - step.offsets[row])
+                step.pool.stats["resumed"] += 1
+                step.pool.stats["rows"] += rows
+                logger.debug("Flash resumed remote_request=%s rows=%d", step.pool.remote_ids.get(slot), rows)
         else:
             output.copy_(hidden)
             mix_out.copy_(mix)
