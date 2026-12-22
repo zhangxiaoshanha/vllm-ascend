@@ -489,6 +489,8 @@ def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, bl
         "vllm_ascend.models.deepseek_v41.model.run_backbone_layers",
         lambda m, h, mix, *args, **kwargs: (h + 1, mix + 2, None),
     )
+    resumed = []
+    monkeypatch.setattr(stage, "trace_handoff", lambda event, key, **data: resumed.append((event, key, data)))
     pos = 0
     for i, size in enumerate([100, total - 101, 1]):
         _chunk(batch, floor, pos, size)
@@ -515,6 +517,7 @@ def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, bl
             pool.reserve("other", overflow)
             assert overflow.encoder_target is None and not pool.available
     assert pool.available == [0] and not adapter.continuations and not pool.remote_ids
+    assert resumed == [("D.resumed", "p", {"rows": total})]
     assert pool.stats["rows"] == total and pool.stats["chunks"] == 3
     assert pool.stats["split_completed"] == pool.stats["split_started"] == pool.stats["resumed"] == 1
     assert pool.planes[0].cache.count_nonzero() == 128 * 512

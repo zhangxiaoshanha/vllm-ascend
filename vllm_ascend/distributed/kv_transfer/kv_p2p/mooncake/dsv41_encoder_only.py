@@ -23,7 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import batch_transfer_sync_read
 from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
-from vllm_ascend.models.deepseek_v41.encoder_handoff import WINDOW, EncoderPool, Ticket, replay_rows
+from vllm_ascend.models.deepseek_v41.encoder_handoff import WINDOW, EncoderPool, Ticket, replay_rows, trace_handoff
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -103,6 +103,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
         # A missed first overlap cannot be recovered by a subsequent chunk.
         del self._waiting_lengths[key]
         if start > floor or not self._available:
+            trace_handoff("P.skip", key, reason="prefix" if start > floor else "capacity")
             logger.debug("Flash export skipped request=%s reason=%s", key, "prefix" if start > floor else "capacity")
             return
         assert self._exports is not None
@@ -110,6 +111,8 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
 
     def _incoming_ticket(self, req, external):
         params = req.kv_transfer_params or {}
+        if self._accept_handoff and params.get("remote_request_id"):
+            trace_handoff("D.ticket", params["remote_request_id"], received=params.get("encoder_ticket") is not None)
         if not self._accept_handoff or not external or params.get("do_virtual") or params.get("encoder_ticket") is None:
             return None
         sampling = getattr(req, "sampling_params", None)
@@ -138,6 +141,14 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
                 and not item.do_virtual
             ):
                 item.encoder_ticket = ticket.slot, ticket.generation
+            if self._accept_handoff:
+                trace_handoff(
+                    "D.dispatch",
+                    item.remote_request_id,
+                    parsed=ticket is not None,
+                    attached=item.encoder_ticket is not None,
+                    external=int(item.num_external_tokens),
+                )
         if self._exports is not None:
             self._schedule_exports(scheduler_output, meta)
         return meta
@@ -149,6 +160,14 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
         elif self._exports and handoff is not None and request.request_id in self._exports:
             handoff["encoder_ticket"] = self._exports[request.request_id].encode(handoff, request.prompt_token_ids)
             logger.debug("Flash ticket issued request=%s", request.request_id)
+        if self._exports is not None:
+            length = len(request.prompt_token_ids or ())
+            trace_handoff(
+                "P.issue",
+                request.request_id,
+                issued=bool(handoff and handoff.get("encoder_ticket")),
+                rows=replay_rows(length, self._handoff_block_size),
+            )
         return delayed, handoff
 
     def update_connector_output(self, connector_output):
@@ -249,6 +268,9 @@ class DeepseekV41EncoderOnlyPullRecvingThread(MooncakePullRecvingThread):
             req.encoder_received = result >= 0 and pool.valid(
                 req.encoder_target, ticket.for_request(req.remote_engine_id, req.remote_request_id)
             )
+            trace_handoff(
+                "D.read", req.remote_request_id, valid=bool(req.encoder_received), size=pool.wire_bytes(ticket.length)
+            )
             logger.debug(
                 "Flash read request=%s bytes=%d valid=%s",
                 req.remote_request_id,
@@ -298,6 +320,7 @@ class DeepseekV41EncoderOnlyPullWorker(MooncakePullConnectorWorker):
             for req_id, req in metadata.requests.items():
                 if req.encoder_ticket is not None and not req.do_virtual:
                     self.encoder_pool.reserve(req_id, req)
+                    trace_handoff("D.reserve", req.remote_request_id, accepted=req.encoder_target is not None)
                     if self.encoder_pool.stats["tickets"] % 128 == 0:
                         logger.info("Flash encoder handoff cumulative worker counts %s", self.encoder_pool.snapshot())
         super().start_load_kv(metadata)

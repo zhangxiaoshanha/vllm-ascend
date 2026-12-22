@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
+from vllm.logger import logger
+
+from vllm_ascend import envs
 
 WINDOW = 128
 CUT = 20
@@ -19,6 +23,16 @@ C2_SOURCES = (2, 8, 14)
 TAG_BYTES = 16
 PROTOCOL = 2
 ALIGNMENT = 2 * 1024 * 1024
+
+
+def trace_handoff(stage: str, key: str, **fields) -> None:
+    """Follow a local marker at event boundaries, including after repeated toggles."""
+    mode = envs.VLLM_ASCEND_HANDOFF_TRACE
+    if mode != "1" and not (os.path.isabs(mode) and os.path.isfile(mode)):
+        return
+    # D uses the original P ID. Keep request text, raw IDs and tickets out of logs.
+    ref = hashlib.sha256(key.encode()).hexdigest()[:24]
+    logger.info("P8TRACE %s", json.dumps(dict(ref=ref, stage=stage, **fields), separators=(",", ":")))
 
 
 def replay_rows(length: int, block: int) -> int:
@@ -215,6 +229,13 @@ class EncoderPool:
             self.stats["ready"] += 1
             self.remote_ids[req.encoder_target] = req.remote_request_id
             self.ready[key] = req.encoder_target, req.local_num_prompt_tokens
+        trace_handoff(
+            "D.ready",
+            req.remote_request_id,
+            published=key in self.ready,
+            failed=bool(failed),
+            cancelled=key in self.cancelled,
+        )
         self.cancelled.discard(key)
 
     def cancel(self, key: str, reason: str = "cancelled") -> None:
@@ -222,6 +243,7 @@ class EncoderPool:
             self.cancelled.add(key)
         elif key in self.ready:
             slot = self.ready.pop(key)[0]
+            trace_handoff("D.fallback", self.remote_ids.get(slot, key), reason=reason)
             self.stats[reason] += 1
             self.remote_ids.pop(slot, None)
             self.available.append(slot)
@@ -242,14 +264,18 @@ class EncoderPool:
         for row, key in enumerate(batch.req_ids[: batch.num_reqs]):
             if key in exports:
                 begin, end = batch.query_start_loc_np[row : row + 2]
+                ticket = Ticket(*exports[key])
+                start = int(batch.num_computed_prefill_tokens_np[row])
                 self.capture(
-                    Ticket(*exports[key]),
-                    int(batch.num_computed_prefill_tokens_np[row]),
+                    ticket,
+                    start,
                     states[begin:end],
                     mix[begin:end],
                     tables,
                     row,
                 )
+                if start + end - begin == ticket.length:
+                    trace_handoff("P.capture", key, length=ticket.length)
 
     def bind(self, groups, caches) -> None:
         # Cache pages can alias other groups at different block IDs. Copy just the selected tensors.

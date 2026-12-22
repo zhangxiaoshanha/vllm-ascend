@@ -87,6 +87,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # In this case, developers need to set this value to "0.9.0" to make sure
     # that the correct package is installed.
     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
+    # Flash P/D handoff diagnostics (non-sensitive). Unset or "0" disables
+    # INFO traces, "1" enables them, an absolute path follows file presence.
+    "VLLM_ASCEND_HANDOFF_TRACE": lambda: os.getenv("VLLM_ASCEND_HANDOFF_TRACE", "0").strip(),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),

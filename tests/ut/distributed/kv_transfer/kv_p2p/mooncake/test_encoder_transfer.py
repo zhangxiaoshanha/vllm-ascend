@@ -3,7 +3,10 @@
 
 import ctypes
 import json
+import runpy
 from concurrent.futures import Future
+from contextlib import nullcontext
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -12,6 +15,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import dsv41_encoder_only as mc
+from vllm_ascend.models.deepseek_v41 import encoder_handoff
 from vllm_ascend.models.deepseek_v41.encoder_handoff import EncoderPool, Ticket
 
 
@@ -266,10 +270,13 @@ def test_registration_counts_extra_region():
 
 
 @pytest.mark.parametrize("block,rows", [(64, 184), (128, 248)])
-def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows):
-    from tests.ut.models.test_deepseek_v41_encoder_handoff import batch_for
+def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkeypatch, tmp_path):
+    from tests.ut.models.test_deepseek_v41_encoder_handoff import batch_for, make_stage
     from vllm_ascend.models.deepseek_v41.encoder_stage import make_step, select_slots
 
+    events = []
+    monkeypatch.setenv("VLLM_ASCEND_HANDOFF_TRACE", "1")
+    monkeypatch.setattr(encoder_handoff, "logger", NS(info=lambda fmt, data: events.append(fmt % data)))
     length = 43000
     tokens = [1] * length
     start = length - rows
@@ -318,7 +325,11 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows):
     assert async_load and external == start + 128
     d._reqs_need_recv["new"] = (new, ([3], []), ([3], []), external)
     req = d.build_connector_meta(None).requests["new"]
-    consumer.reserve("new", req)
+    worker = object.__new__(mc.DeepseekV41EncoderOnlyPullWorker)
+    worker.encoder_pool = consumer
+    worker.kv_transfer_config = NS(is_kv_consumer=True)
+    worker._recving_thread = Mock()
+    worker.start_load_kv(NS(requests={"new": req}))
 
     def read(session, local, remote, sizes):
         assert sizes == [producer.wire_bytes(length)]
@@ -336,9 +347,62 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows):
     step = make_step(batch, selected, consumer, None, 1)
     out = hidden.new_empty(batch.num_tokens_after_padding, *hidden.shape[1:])
     mix_out = mix.new_empty(batch.num_tokens_after_padding, *mix.shape[1:])
-    step.merge(torch.full_like(out[:5], -1), torch.zeros_like(mix_out[:5]), out, mix_out)
+    adapter, _ = make_stage(monkeypatch, block=block)
+    adapter.step = step
+    monkeypatch.setattr(adapter, "early_context", lambda *args: nullcontext())
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.model.run_backbone_layers", lambda model, h, m, *args, **kwargs: (h, m, None)
+    )
+    adapter.run(
+        torch.full_like(out, -1),
+        torch.zeros_like(mix_out),
+        batch.positions,
+        batch.positions,
+        [],
+        torch.empty(0),
+        out,
+        mix_out,
+    )
     assert torch.equal(out[1 : 1 + rows], hidden) and torch.equal(mix_out[1 : 1 + rows], mix)
     assert out[step.early].eq(-1).all() and out[batch.num_tokens :].eq(0).all()
+
+    check = runpy.run_path(str(Path(__file__).resolve().parents[6] / "tools/check_encoder_handoff.py"))["check"]
+    log = tmp_path / "worker.log"
+    log.write_text("\n".join(reversed(events)))
+    assert check([log], 1)
+    assert not check([log], 2)
+    # Dropped ticket, a failed READ, and READ-only cannot prove a resume.
+    for name, field in [("D.ticket", "received"), ("D.read", "valid"), ("D.ready", "published")]:
+        log.write_text(
+            "\n".join(line.replace(f'"{field}":true', f'"{field}":false') if name in line else line for line in events)
+        )
+        assert not check([log], 1)
+    log.write_text("\n".join(events[:-1]))
+    assert not check([log], 1)
+    log.write_text("")
+    assert not check([log], 1)
+
+
+def test_trace_reopens_without_restarting_or_resetting_the_pool(monkeypatch, tmp_path):
+    lines = []
+    monkeypatch.setattr(encoder_handoff, "logger", NS(info=lambda fmt, data: lines.append(json.loads(data))))
+    marker = tmp_path / "trace"
+    ticket = Ticket(0, "12" * 16, 384)
+    monkeypatch.delenv("VLLM_ASCEND_HANDOFF_TRACE", raising=False)
+    assert incoming(ticket).encoder_ticket and not lines
+    monkeypatch.setenv("VLLM_ASCEND_HANDOFF_TRACE", str(marker))
+    for enabled in (False, True, False, True):
+        if enabled:
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+        lines.clear()
+        assert incoming(ticket, encoder_ticket=None).encoder_ticket is None
+        if enabled:
+            assert [event["stage"] for event in lines] == ["D.ticket", "D.dispatch"]
+            assert not lines[0]["received"] and not lines[1]["attached"]
+        else:
+            assert not lines
 
 
 def test_delayed_export_uses_actual_overlap_and_never_publishes_a_partial_tail():

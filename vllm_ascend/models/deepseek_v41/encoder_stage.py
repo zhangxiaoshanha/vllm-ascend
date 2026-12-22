@@ -23,7 +23,7 @@ from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
-from .encoder_handoff import CUT, EncoderPool, replay_rows
+from .encoder_handoff import CUT, EncoderPool, replay_rows, trace_handoff
 
 
 class _EarlyAttnMetadata(ModelSpecificAttnMetadata):
@@ -510,6 +510,11 @@ class EncoderStage:
                     step.pool.stats["resumed"] += 1
                     if row in step.source_offsets:
                         step.pool.stats["split_completed"] += 1
+                    trace_handoff(
+                        "D.resumed",
+                        step.pool.remote_ids.get(slot, ""),
+                        rows=int(step.source_offsets.get(row, 0)) + rows,
+                    )
                     logger.debug(
                         "Flash resumed remote_request=%s rows=%d",
                         step.pool.remote_ids.get(slot),
