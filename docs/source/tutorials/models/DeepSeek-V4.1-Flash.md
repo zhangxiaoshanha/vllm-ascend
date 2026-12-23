@@ -1538,9 +1538,16 @@ that includes that change to get the optimization with the same serving flags.
     D request credit before sending P a prompt. P allocates the physical slot
     after KV allocation. Completion of a delayed send returns the P credit.
     A prompt with no ticket returns it at P completion. D returns its request
-    credit at scheduler finish. Actual destination pages and receive buffers
+    credit at scheduler finish or, if cancelled during a READ, after all
+    workers report completion of that transfer. Destination pages and receive buffers
     remain under D worker control. A lease expiry or an orphan credit is an
     abnormal release. Inspect the counters even if HTTP requests succeeded.
+    Duplicate live reporters for a rank pause admission until a single
+    reporter remains for that rank and the other heartbeat has expired (8 s).
+    Inspect `conflicting_ranks` and `rank_conflicts` in `/arm_stats`.
+    The proxy counts a ticket in `normal_handoff` only after both credits
+    return normally and the HTTP response completes without a reported error.
+    Use `D.resumed` to confirm actual recovery on D.
     The `observe` control uses the same early allocation and DP routing
     without limiting concurrency. Drain before switching policies.
 

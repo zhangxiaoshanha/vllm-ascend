@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("uvicorn.error")
 ROLES = ("P", "D")
+HEARTBEAT_TTL = 8
 
 
 def trace(stage, ref, **values):
@@ -62,6 +63,9 @@ class Lease:
     depth: int = 0
     p_load: int = 0
     d_load: int = 0
+    ticket: bool = False
+    error: str | None = None
+    stream_done: bool = False
 
     def rank(self, role):
         return self.p if role == "P" else self.d
@@ -81,6 +85,8 @@ class Gate:
         self.leases: dict[str, Lease] = {}
         self.boot = uuid4().hex
         self.engines = {}
+        self.rank_reports = {}
+        self.conflicts = set()
         self.waiters = deque()
         self.counts = Counter(
             dict.fromkeys(
@@ -93,6 +99,7 @@ class Gate:
                     "ticket_removed",
                     "errors",
                     "orphans",
+                    "rank_conflicts",
                 ),
                 0,
             )
@@ -101,8 +108,9 @@ class Gate:
     def ready(self):
         now = monotonic()
         return (
-            len(self.engines) == sum(self.sizes.values())
-            and all(now - t < 8 for _, t in self.engines.values())
+            not self.conflicts
+            and len(self.engines) == sum(self.sizes.values())
+            and all(now - t < HEARTBEAT_TTL for _, t in self.engines.values())
             and len({cfg[3] for cfg, _ in self.engines.values()}) == 1
         )
 
@@ -111,6 +119,7 @@ class Gate:
             self.counts,
             boot=self.boot,
             ready=self.ready(),
+            conflicting_ranks=sorted(f"{r}{i}" for r, i in self.conflicts),
             policy=self.policy,
             waiting=len(self.waiters),
             outstanding=len(self.leases),
@@ -134,17 +143,30 @@ class Gate:
 
     def feedback(self, msg):
         role, rank = msg.role, msg.rank
-        if (
-            role not in ROLES
-            or msg.dp != self.sizes[role]
-            or rank >= msg.dp
-            or min(msg.slots, msg.seqs) < self.limits[role]
-        ):
-            raise HTTPException(409, "Inconsistent rank, DP size or per-rank capacity")
-        previous = self.engines.get((role, rank))
+        if role not in ROLES or rank >= self.sizes[role]:
+            raise HTTPException(409, "Unknown role or rank")
+        owner = role, rank
+        previous = self.engines.get(owner)
         identity = (msg.boot, msg.slots, msg.seqs, msg.block, msg.mbt, msg.async_scheduling, msg.speculative_tokens)
-        if previous and previous[0] != identity and monotonic() - previous[1] < 8:
-            raise HTTPException(409, "Duplicate live rank")
+        # A 409 alone leaves the original registration live. Remember both
+        # reporters so another heartbeat cannot silently reopen admission.
+        now = monotonic()
+        reports = self.rank_reports.setdefault(owner, {})
+        reports[identity] = now
+        for source, at in list(reports.items()):
+            if now - at >= HEARTBEAT_TTL:
+                del reports[source]
+        if len(reports) > 1:
+            if owner not in self.conflicts:
+                self.counts["rank_conflicts"] += 1
+                logger.error("P8 admission paused, duplicate rank %s%d", role, rank)
+            self.conflicts.add(owner)
+            # The incumbent can still drain existing requests in this state.
+            if not previous or previous[0] != identity:
+                raise HTTPException(409, "Duplicate live rank")
+        if msg.dp != self.sizes[role] or min(msg.slots, msg.seqs) < self.limits[role]:
+            self.engines.pop(owner, None)
+            raise HTTPException(409, "Inconsistent DP size or per-rank capacity")
         # After a proxy restart wait for pre-existing requests to drain.
         if any(key not in self.leases for key in msg.active):
             self.engines.pop((role, rank), None)
@@ -167,7 +189,10 @@ class Gate:
                 msg.async_scheduling,
                 msg.speculative_tokens,
             )
-        self.engines[role, rank] = identity, monotonic()
+        self.engines[owner] = identity, now
+        if len(reports) == 1 and owner in self.conflicts:
+            self.conflicts.remove(owner)
+            logger.info("P8 duplicate rank cleared %s%d", role, rank)
         for key, reason in msg.done.items():
             if lease := self.leases.get(key):
                 self.release(lease, role, reason)
@@ -234,6 +259,14 @@ class Gate:
                 raise HTTPException(503, "Admission queue timeout") from exc
             raise
 
+    def fail(self, lease, reason):
+        # A bad stream and a later scheduler error can describe the same request.
+        if lease.error is None:
+            lease.error = reason
+            self.counts["errors"] += 1
+            if lease.ref:
+                trace("Proxy.error", lease.ref, reason=reason, p=lease.p, d=lease.d)
+
     def release(self, lease, role, reason):
         if role in lease.released:
             return
@@ -242,12 +275,16 @@ class Gate:
         self.counts[role + "_returned"] += 1
         if reason == "expired":
             self.counts["expired"] += 1
+        if (role == "D" and reason != "finished") or (role == "P" and reason not in ("finished_sending", "no_ticket")):
+            self.fail(lease, "abnormal_" + role + "_release")
         self._retire(lease)
 
     def _retire(self, lease):
         if len(lease.released) == 2 and lease.ended is not None and self.leases.pop(lease.token, None):
             if lease.ref:
-                trace("Proxy.return", lease.ref, p=lease.p, d=lease.d, releases=lease.released)
+                if lease.ticket and not lease.error:
+                    self.counts["normal_handoff"] += 1
+                trace("Proxy.return", lease.ref, p=lease.p, d=lease.d, releases=lease.released, error=lease.error)
             else:
                 logger.warning(
                     "P8 admission ended before handoff p=%s d=%s releases=%s", lease.p, lease.d, lease.released
@@ -288,7 +325,13 @@ def prefill(body, token):
 
 
 def handoff(result, lease):
-    params = result.get("kv_transfer_params") or {}
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("kv_transfer_params"), dict)
+        or not isinstance(result.get("usage"), dict)
+    ):
+        raise HTTPException(502, "Missing encoder-only response fields")
+    params = result["kv_transfer_params"]
     length, covered = params.get("remote_num_prompt_tokens"), params.get("remote_num_cached_tokens")
     blocks = params.get("remote_block_ids")
     if (
@@ -297,7 +340,8 @@ def handoff(result, lease):
         or params.get("do_remote_prefill") is not True
         or params.get("do_remote_decode")
         or params.get("do_virtual")
-        or (result.get("usage") or {}).get("completion_tokens") != 0
+        or result["usage"].get("completion_tokens") != 0
+        or not isinstance(params.get("remote_request_id"), str)
         or type(covered) is not int
         or type(length) is not int
         or not 0 <= covered <= length
@@ -308,6 +352,7 @@ def handoff(result, lease):
     ):
         raise HTTPException(502, "Wrong P rank or invalid encoder-only response")
     lease.ref = hashlib.sha256(params["remote_request_id"].encode()).hexdigest()[:24]
+    lease.ticket = params.get("encoder_ticket") is not None
     trace(
         "Proxy.admit",
         lease.ref,
@@ -322,14 +367,44 @@ def handoff(result, lease):
     return dict(params, handoff_credit=lease.token)
 
 
-async def timed_stream(response, rid, urls, start, p_start, p_done, d_start):
+def checked_choices(payload):
+    if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("object") == "error":
+        raise ValueError("Backend reported an error")
+    choices = payload.get("choices", [])
+    if not isinstance(choices, list) or any(
+        not isinstance(choice, dict) or choice.get("finish_reason") in ("error", "abort", "aborted")
+        for choice in choices
+    ):
+        raise ValueError("Invalid completion")
+    return choices
+
+
+async def relay_stream(response, gate, lease, timed, rid, urls, start, p_start, p_done, d_start):
+    """vLLM can return HTTP 200 before reporting generation errors in SSE data."""
     first = last = None
+    seen_choices = False
+    done = False
+    frame = []
     tokens = 0
     async for line in response.aiter_lines():
+        if not line:
+            # Send each complete SSE event in one write. A truncated [DONE]
+            # without the terminating blank line is not a complete event.
+            yield "\n".join(frame) + "\n\n"
+            frame.clear()
+            if done:
+                lease.stream_done = True
+            continue
+        frame.append(line)
+        if line.startswith("event:") and line[6:].strip() == "error":
+            gate.fail(lease, "stream_error")
         if line.startswith("data:"):
             data = line[5:].strip()
             if data == "[DONE]":
-                if first is not None:
+                done = True
+                if not seen_choices:
+                    gate.fail(lease, "empty_stream")
+                if timed and first is not None and not lease.error:
                     timing = dict(
                         request_id=rid,
                         status="ok",
@@ -345,12 +420,21 @@ async def timed_stream(response, rid, urls, start, p_start, p_done, d_start):
                     )
                     yield "data: " + json.dumps({"p8_timing": timing}) + "\n\n"
             elif data:
-                for choice in json.loads(data).get("choices") or ():
-                    if ids := choice.get("token_ids"):
-                        last = monotonic()
-                        first = first or last
-                        tokens += len(ids)
-        yield line + "\n"
+                try:
+                    choices = checked_choices(json.loads(data))
+                    seen_choices |= bool(choices)
+                    if timed:
+                        for choice in choices:
+                            if ids := choice.get("token_ids"):
+                                last = monotonic()
+                                first = first or last
+                                tokens += len(ids)
+                except (ValueError, TypeError):
+                    # Preserve the original error for the client.
+                    gate.fail(lease, "stream_error")
+    if frame:
+        gate.fail(lease, "incomplete_stream")
+        yield "\n".join(frame) + "\n"
 
 
 class Relay(StreamingResponse):
@@ -364,6 +448,8 @@ class Relay(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
+            if not self.lease.stream_done:
+                self.gate.fail(self.lease, "incomplete_stream")
             self.gate.end(self.lease)
             await self.upstream.aclose()
 
@@ -453,36 +539,42 @@ def make_app(gate, urls, peers, *, transport=None):
             producer = await client.post(urls["P"] + path, headers=headers("P"), json=prefill(body, lease.token))
             p_done = monotonic()
             if not producer.is_success:
-                gate.counts["errors"] += 1
+                gate.fail(lease, "prefill_http_error")
                 if 400 <= producer.status_code < 500:
                     gate.release(lease, "P", "rejected")
                 return Response(producer.content, status_code=producer.status_code, media_type="application/json")
             params = handoff(producer.json(), lease)
-            ticket = params.get("encoder_ticket") is not None
-            gate.counts["ticket_received" if ticket else "no_ticket"] += 1
+            gate.counts["ticket_received" if lease.ticket else "no_ticket"] += 1
             body["kv_transfer_params"] = params
             message = client.build_request("POST", urls["D"] + path, headers=headers("D"), json=body)
             d_start = monotonic()
             lease.sent.add("D")
             upstream = await client.send(message, stream=True)
             if not upstream.is_success:
-                gate.counts["errors"] += 1
+                gate.fail(lease, "decode_http_error")
                 if 400 <= upstream.status_code < 500:
                     gate.release(lease, "D", "rejected")
                 return Response(await upstream.aread(), status_code=upstream.status_code, media_type="application/json")
-            if ticket:
+            if lease.ticket:
                 gate.counts["ticket_forwarded"] += 1
-                gate.counts["normal_handoff"] += 1
             if not body.get("stream"):
-                return Response(await upstream.aread(), media_type="application/json")
-            content = upstream.aiter_bytes()
-            if request.headers.get("X-P8-Timing") == "1" and body.get("return_token_ids"):
-                content = timed_stream(upstream, rid, urls, start, p_start, p_done, d_start)
+                raw = await upstream.aread()
+                result = json.loads(raw)
+                if not checked_choices(result) and not result.get("token_ids"):
+                    raise ValueError("Missing completion")
+                return Response(raw, media_type="application/json")
+            timed = request.headers.get("X-P8-Timing") == "1" and body.get("return_token_ids")
+            content = relay_stream(upstream, gate, lease, timed, rid, urls, start, p_start, p_done, d_start)
             relay = Relay(content, upstream, gate, lease)
             streaming = True
             return relay
+        except (HTTPException, asyncio.CancelledError):
+            if lease:
+                gate.fail(lease, "rejected_or_cancelled")
+            raise
         except (httpx.HTTPError, ValueError) as exc:
-            gate.counts["errors"] += 1
+            if lease:
+                gate.fail(lease, "invalid_backend_response")
             raise HTTPException(502, "Backend unavailable or invalid response") from exc
         finally:
             watcher.cancel()

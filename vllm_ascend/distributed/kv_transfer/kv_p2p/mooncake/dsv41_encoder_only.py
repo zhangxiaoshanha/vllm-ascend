@@ -44,6 +44,7 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
     _wait_ms: int = 0
     _dp_rank: int = 0
     _feedback: HandoffFeedback | None = None
+    _finish_after_read: dict[str, tuple[str, str]] | None = None
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
         # Validate the layout before the Pull scheduler starts its background threads.
@@ -277,13 +278,35 @@ class DeepseekV41EncoderOnlyPrefillScheduler(MooncakePullConnectorScheduler):
         elif self._feedback is not None:
             params = request.kv_transfer_params or {}
             remote = params.get("remote_request_id")
+            reason = (
+                "finished"
+                if request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
+                else request.status.name.lower()
+            )
+            # Core may finish an aborted request before its asynchronous KV
+            # load drains. Keep its D credit active in feedback snapshots
+            # until the same worker completion that lets Core free the KV.
+            pending = request.request_id in self._reqs_recv_info
             if remote:
-                trace_handoff("D.finish", remote, dp=self._dp_rank, status=request.status.name)
-            self._feedback.release(request.request_id, "finished")
+                trace_handoff("D.finish", remote, dp=self._dp_rank, status=request.status.name, deferred=pending)
+            if pending:
+                if self._finish_after_read is None:
+                    self._finish_after_read = {}
+                self._finish_after_read.setdefault(request.request_id, (remote or request.request_id, reason))
+            else:
+                self._feedback.release(request.request_id, reason)
         return delayed, handoff
 
     def update_connector_output(self, connector_output):
         super().update_connector_output(connector_output)
+        if self._feedback is not None and self._finish_after_read:
+            for key in connector_output.finished_recving or ():
+                deferred = self._finish_after_read.pop(key, None)
+                if deferred is not None:
+                    remote, reason = deferred
+                    failed = key in (connector_output.failed_recving or ())
+                    trace_handoff("D.drain", remote, dp=self._dp_rank, failed=failed, reason=reason)
+                    self._feedback.release(key, "read_failed" if failed else reason)
         for req_id in connector_output.finished_sending or ():
             expired = getattr(self._sending_thread, "last_expired", None)
             reason = "expired" if isinstance(expired, set) and req_id in expired else "finished_sending"

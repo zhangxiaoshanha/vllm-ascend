@@ -19,7 +19,19 @@ STAGES = {
 }
 
 
+def terminal_error(events):
+    if "D.finish" in events and events["D.finish"].get("status") not in ("FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED"):
+        return "abnormal D terminal status"
+    if events.get("Proxy.return", {}).get("error") or "Proxy.error" in events:
+        return "failed proxy response"
+    if events.get("D.finish", {}).get("deferred") or "D.drain" in events:
+        return "D request terminated during a pending READ"
+    return None
+
+
 def outcome(events):
+    if error := terminal_error(events):
+        return error
     for name in ("P.skip", "D.fallback"):
         if name in events:
             return f"{name} {events[name]['reason']}"
@@ -76,6 +88,8 @@ def timing(values):
 
 def route(events, issued):
     """Classify one completed KEEP request. Missing evidence never implies a cache hit."""
+    if error := terminal_error(events):
+        raise ValueError(error)
     if "D.no_read" in events:
         event = events["D.no_read"]
         if any(name.startswith("D.") and name not in ("D.no_read", "D.finish") for name in events):

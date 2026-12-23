@@ -28,6 +28,7 @@ def scheduler():
     obj.engine_id = "P"
     obj._waiting_lengths = {}
     obj._reqs_need_recv = {}
+    obj._reqs_recv_info = {}
     obj._reqs_need_send = {}
     obj._reqs_in_batch = set()
     return obj
@@ -510,6 +511,12 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, joint,
         ]
         log.write_text("\n".join(events))
         assert audit([log], 1, 1, external, 0, joint=True)
+        for bad in ("FINISHED_ERROR", "FINISHED_ABORTED", "FINISHED_IGNORED", "UNKNOWN"):
+            log.write_text("\n".join(events).replace("FINISHED_LENGTH_CAPPED", bad))
+            assert not audit([log], 1, 1, external, 0, joint=True)
+            assert not check([log], 1)
+        log.write_text("\n".join(events).replace('"error":null', '"error":"incomplete_stream"'))
+        assert not audit([log], 1, 1, external, 0, joint=True)
         for missing in ("P.admit", "P.release", "Proxy.admit", "Proxy.return", "D.restore", "D.finish", "D.retire"):
             log.write_text("\n".join(line for line in events if missing not in line))
             assert not audit([log], 1, 1, external, 0, joint=True)
@@ -569,6 +576,103 @@ def feedback(module, gate, role, rank=0, done=None, **kwargs):
         boot="b" * 32,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_joint_cancel_defers_d_credit_until_worker_read_drains(failed):
+    proxy = proxy_module()
+
+    async def scenario():
+        gate = proxy.Gate(dict(P=1, D=1), dict(P=2, D=1))
+        for role in ("P", "D"):
+            gate.feedback(feedback(proxy, gate, role))
+        lease = await gate.acquire()
+        lease.sent.update(("P", "D"))
+        gate.end(lease)
+        d = scheduler()
+        d._feedback, d._heartbeat_thread, d._recving_thread, d._sending_thread = Mock(), Mock(), Mock(), None
+        d.kv_transfer_config = NS(kv_load_failure_policy="fail")
+        d._reqs_recv_info["x"] = ("p", 42, "remote")
+        pool = EncoderPool(1, 64, torch.device("cpu"))
+        pool.reserve("x", NS(remote_request_id="remote"))
+        pool.cancel("x")
+        req = NS(
+            request_id="x", kv_transfer_params={"remote_request_id": "remote"}, status=mc.RequestStatus.FINISHED_ABORTED
+        )
+        d.request_finished(req, ())
+        d._feedback.release.assert_not_called()
+        d._heartbeat_thread.remove_request.assert_not_called()
+        waiting = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        assert not waiting.done() and not pool.available
+
+        pool.complete("x", failed)
+        result = NS(finished_recving={"x"}, failed_recving={"x"} if failed else set(), finished_sending=None)
+        d.update_connector_output(result)
+        d._heartbeat_thread.remove_request.assert_called_once_with("x")
+        d.update_connector_output(result)
+        d._recving_thread.add_request.assert_called_once_with("p", 42, "remote")
+        reason = "read_failed" if failed else "finished_aborted"
+        d._feedback.release.assert_called_once_with("x", reason)
+        gate.feedback(feedback(proxy, gate, "D", done={lease.token: reason}))
+        next_lease = await asyncio.wait_for(waiting, timeout=1)
+        target = NS(encoder_target=None)
+        pool.reserve("next", target)
+        assert target.encoder_target == 0 and not pool.stats["capacity"]
+        gate.feedback(feedback(proxy, gate, "P", done={lease.token: "finished_sending"}))
+        assert not d._finish_after_read and gate.counts["errors"] == 1
+        gate.end(next_lease)
+        assert not gate.leases
+
+    asyncio.run(scenario())
+
+
+def test_joint_abort_before_read_returns_d_credit_immediately():
+    d = scheduler()
+    d._feedback, d._heartbeat_thread = Mock(), None
+    req = NS(request_id="x", kv_transfer_params={"do_remote_prefill": True}, status=mc.RequestStatus.FINISHED_ABORTED)
+    d.request_finished(req, ())
+    d._feedback.release.assert_called_once_with("x", "finished_aborted")
+    assert not d._finish_after_read
+
+
+@pytest.mark.parametrize("survivor", ["incumbent", "replacement"])
+def test_joint_proxy_duplicate_rank_blocks_queued_and_new_requests(monkeypatch, survivor):
+    proxy = proxy_module()
+    now = [0]
+    monkeypatch.setitem(proxy.Gate.ready.__globals__, "monotonic", lambda: now[0])
+
+    async def scenario():
+        gate = proxy.Gate(dict(P=1, D=1), dict(P=1, D=1))
+        primary, other = feedback(proxy, gate, "D"), feedback(proxy, gate, "D")
+        other.boot = "c" * 32
+        gate.feedback(feedback(proxy, gate, "P"))
+        gate.feedback(primary)
+        first = await gate.acquire()
+        first.sent.update(("P", "D"))
+        waiting = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        for _ in range(2):
+            with pytest.raises(proxy.HTTPException) as err:
+                gate.feedback(other)
+            assert err.value.status_code == 409
+            gate.feedback(primary)
+            assert not gate.ready() and gate.snapshot()["conflicting_ranks"] == ["D0"]
+        with pytest.raises(proxy.HTTPException) as err:
+            await gate.acquire()
+        assert err.value.status_code == 503 and gate.counts["rank_conflicts"] == 1
+        gate.end(first)
+        gate.feedback(feedback(proxy, gate, "P", done={first.token: "finished_sending"}))
+        gate.feedback(feedback(proxy, gate, "D", done={first.token: "finished"}))
+        assert not gate.leases and not waiting.done()
+        now[0] += proxy.HEARTBEAT_TTL
+        gate.feedback(feedback(proxy, gate, "P"))
+        gate.feedback(primary if survivor == "incumbent" else other)
+        assert gate.ready() and not gate.conflicts
+        gate.end(await asyncio.wait_for(waiting, timeout=1))
+        assert not gate.leases
+
+    asyncio.run(scenario())
 
 
 def test_joint_proxy_backpressure_and_independent_returns():
@@ -640,6 +744,75 @@ def test_joint_proxy_disconnect_and_reconcile():
         msg.dp = 2
         with pytest.raises(proxy.HTTPException):
             gate.feedback(msg)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "sse", "timed", "truncated", "partial_done", "malformed", "empty", "late_abort", "json_error", "bad_p"],
+)
+def test_joint_proxy_terminal_errors(case):
+    proxy = proxy_module()
+    gate = proxy.Gate(dict(P=1, D=1), dict(P=1, D=1))
+    for role in ("P", "D"):
+        gate.feedback(feedback(proxy, gate, role))
+
+    def backend(request):
+        key = json.loads(request.content)["kv_transfer_params"]["handoff_credit"]
+        if request.url.host == "p":
+            gate.feedback(feedback(proxy, gate, "P", done={key: "finished_sending"}))
+            if case == "bad_p":
+                return httpx.Response(200, json={"error": "no kv"})
+            kv = dict(
+                do_remote_prefill=True,
+                cache_only=True,
+                remote_engine_id="p",
+                remote_host="p",
+                remote_block_ids=[[1]],
+                remote_request_id=key,
+                remote_port=1,
+                remote_num_cached_tokens=512,
+                remote_num_prompt_tokens=513,
+                handoff_producer_dp=0,
+                encoder_ticket=[1],
+            )
+            return httpx.Response(200, json=dict(usage=dict(completion_tokens=0), kv_transfer_params=kv))
+        if case != "late_abort":
+            gate.feedback(feedback(proxy, gate, "D", done={key: "finished_error" if case == "timed" else "finished"}))
+        if case == "json_error":
+            return httpx.Response(200, json={"error": {"message": "failed"}})
+        raw = b'data: {"choices":[{"token_ids":[1]}]}\n\n' if case != "empty" else b""
+        if case in ("sse", "timed"):
+            raw += b'data: {"error":{"message":"forced error"}}\n\n'
+        if case == "malformed":
+            raw += b"data: broken\n\n"
+        if case == "partial_done":
+            raw += b"data: [DONE]\n"
+        elif case != "truncated":
+            raw += b"data: [DONE]\n\n"
+        return httpx.Response(200, content=raw)
+
+    async def scenario():
+        app = proxy.make_app(gate, dict(P="http://p", D="http://d"), set(), transport=httpx.MockTransport(backend))
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client,
+        ):
+            response = await client.post(
+                "/v1/completions",
+                headers={"X-P8-Timing": "1" if case == "timed" else "0"},
+                json={"prompt": [1] * 513, "max_tokens": 10, "stream": case != "json_error", "return_token_ids": True},
+            )
+            assert response.status_code == (502 if case in ("json_error", "bad_p") else 200)
+            if case in ("sse", "timed"):
+                assert "forced error" in response.text and "p8_timing" not in response.text
+            if case == "late_abort":
+                assert not gate.counts["normal_handoff"]
+                gate.feedback(feedback(proxy, gate, "D", done={next(iter(gate.leases)): "finished_aborted"}))
+            assert not gate.leases and gate.counts["ticket_forwarded"] == int(case != "bad_p")
+            assert gate.counts["normal_handoff"] == int(case == "ok")
+            assert gate.counts["errors"] == int(case != "ok")
 
     asyncio.run(scenario())
 
