@@ -1528,6 +1528,28 @@ def run_backbone_layers(
     return hidden_states, pre_mix, last_layer
 
 
+def forward_consumer_tail(model, states, mix, positions, input_ids, token_mask, aux_hidden_states):
+    """Consume the L19 boundary with the original replay and DSpark row layout.
+
+    L0 auxiliary rows are already captured. Flash has no Engram layers at
+    or after the boundary. Keep L20+ visible to PIECEWISE compilation.
+    """
+    return run_backbone_layers(
+        model,
+        states,
+        mix,
+        positions,
+        input_ids,
+        {},
+        token_mask,
+        start=DSV41_ENCODER_ONLY_BOUNDARY_LAYER,
+        layer_end=model.end_layer,
+        fusion_end=model.end_layer if model.decoder_replay_layers is None else model.decoder_replay_start,
+        aux_layers=model.aux_hidden_state_layers,
+        aux_hidden_states=aux_hidden_states,
+    )
+
+
 @support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0})
 class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     """V4.1 backbone with delayed HC collapse and shared attention state."""
@@ -1841,7 +1863,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             if (getattr(vllm_config, "additional_config", None) or {}).get("encoder_handoff_slots", 0):
                 from .encoder_stage import EncoderStage
 
-                self.encoder_stage = EncoderStage(self, vllm_config)
+                self.encoder_stage = EncoderStage(
+                    self,
+                    vllm_config,
+                    separate_tail=not self._encoder_only_prefill
+                    and getattr(get_ascend_config(), "encoder_handoff_separate_tail", False),
+                )
                 if not self._encoder_only_prefill:
                     self.encoder_stage_name = f"{prefix}.encoder_stage" if prefix else "encoder_stage"
                     context = vllm_config.compilation_config.static_forward_context
@@ -2656,25 +2683,27 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 mix_out,
                 self.encoder_stage_name,
             )
-            hidden_states, pre_mix = output, mix_out
-            start = DSV41_ENCODER_ONLY_BOUNDARY_LAYER
-        hidden_states, pre_mix, last_layer = run_backbone_layers(
-            self,
-            hidden_states,
-            pre_mix,
-            positions,
-            input_ids,
-            lookups,
-            token_mask,
-            start=start,
-            layer_end=layer_end,
-            fusion_end=fusion_end,
-            aux_layers=aux_layers,
-            aux_hidden_states=aux_hidden_states,
-            engram_pending=engram_pending,
-            engram_mask_ready_event=engram_mask_ready_event,
-            engram_graph_events=engram_graph_events,
-        )
+            hidden_states, pre_mix, last_layer = forward_consumer_tail(
+                self, output, mix_out, positions, input_ids, token_mask, aux_hidden_states
+            )
+        else:
+            hidden_states, pre_mix, last_layer = run_backbone_layers(
+                self,
+                hidden_states,
+                pre_mix,
+                positions,
+                input_ids,
+                lookups,
+                token_mask,
+                start=start,
+                layer_end=layer_end,
+                fusion_end=fusion_end,
+                aux_layers=aux_layers,
+                aux_hidden_states=aux_hidden_states,
+                engram_pending=engram_pending,
+                engram_mask_ready_event=engram_mask_ready_event,
+                engram_graph_events=engram_graph_events,
+            )
         self.shared_attention_state.reset()
         # The loop stops before L20 in encoder-only prefill because L20 has no MoE.
         # L20 uses L19's output to prepare the attention input and writes KV

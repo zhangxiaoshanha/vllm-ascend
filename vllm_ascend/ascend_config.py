@@ -828,6 +828,7 @@ class AscendConfig:
     encoder_handoff_slots: int = Field(default=0, ge=0, strict=True)
     encoder_handoff_wait_ms: int = Field(default=0, ge=0, strict=True)
     encoder_handoff_coordinator: str = Field(default="", strict=True)
+    encoder_handoff_separate_tail: bool = Field(default=False, strict=True)
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
@@ -975,6 +976,8 @@ class AscendConfig:
             raise ValueError("encoder_handoff_slots requires dsv41_encoder_only_prefill.")
         if self.encoder_handoff_wait_ms and not self.encoder_handoff_slots:
             raise ValueError("encoder_handoff_wait_ms requires positive encoder_handoff_slots.")
+        if self.encoder_handoff_separate_tail and not self.encoder_handoff_slots:
+            raise ValueError("encoder_handoff_separate_tail requires positive encoder_handoff_slots.")
         if self.encoder_handoff_coordinator:
             url = urlsplit(self.encoder_handoff_coordinator)
             if (

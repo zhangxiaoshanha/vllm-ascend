@@ -139,6 +139,20 @@ def _validate_dsv41_encoder_only_p_config(vllm_config: VllmConfig, ascend_config
         if spec is not None:
             if not spec.use_dspark():
                 raise ValueError("V4.1 encoder-only prefill only supports DSpark.")
+        if getattr(ascend_config, "encoder_handoff_separate_tail", False):
+            if (
+                getattr(scheduler, "enable_prefill_hold", False)
+                or getattr(scheduler, "prefill_schedule_interval", 1) != 1
+            ):
+                raise ValueError(
+                    "Separate Tail owns DP scheduling. Disable prefill hold and set prefill_schedule_interval=1."
+                )
+            name = "DeepseekV41AsyncTailScheduler" if scheduler.async_scheduling else "DeepseekV41TailScheduler"
+            cls = f"vllm_ascend.core.dsv41_cache_only_scheduler.{name}"
+            if scheduler.scheduler_cls not in (None, cls):
+                raise ValueError("Separate Tail requires the Ascend Tail scheduler.")
+            scheduler.scheduler_cls = cls
+            logger.info_once("Flash D separate Tail scheduling enabled with %s", name)
         return
 
     if (

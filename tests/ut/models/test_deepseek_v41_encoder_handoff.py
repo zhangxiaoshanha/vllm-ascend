@@ -241,6 +241,74 @@ def test_mixed_stage_retains_decode_and_dspark(monkeypatch, mode):
     assert pool.available == [0] and adapter.step is None
 
 
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_separate_tail_two_prompts_keep_dspark_rows(monkeypatch, mode):
+    from vllm_ascend.models.deepseek_v41.model import forward_consumer_tail
+
+    adapter, _ = make_stage(monkeypatch)
+    adapter.separate_tail = True
+    pool = EncoderPool(2, 64, torch.device("cpu"))
+    pool.available.clear()
+    pool.ready.update(a=(1, 513), b=(0, 576))
+    pool.remote_ids = {1: "first", 0: "second"}
+    monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
+    monkeypatch.setattr(pool, "plan_restore", lambda *args: [])
+    monkeypatch.setattr(adapter, "_early_metadata", lambda *args: pytest.fail("unexpected early metadata"))
+    monkeypatch.setattr(stage.EncoderStep, "merge", lambda *args: pytest.fail("unexpected batch scatter"))
+    batch, _ = batch_for()
+    batch.req_ids = ["a", "b"]
+    batch.num_reqs = 2
+    batch.is_prefilling_np = np.array([True, True])
+    batch.prefill_len_np = np.array([513, 576])
+    batch.num_computed_prefill_tokens_np = np.array([384, 448])
+    batch.num_scheduled_tokens = np.array([129, 128])
+    batch.num_draft_tokens_per_req = None
+    batch.query_start_loc_np = np.array([0, 129, 257])
+    batch.num_tokens, batch.num_tokens_after_padding = 257, 320
+    batch.positions = torch.arange(320)
+    pool.views["states"][1].fill_(3)
+    pool.views["states"][0].fill_(5)
+    pool.views["mix"][1].fill_(7)
+    pool.views["mix"][0].fill_(9)
+    adapter.prepare(batch, mode, (), None, [], None, batch.num_computed_prefill_tokens_np)
+    assert adapter.step.tail_only and adapter.step.early.numel() == 0 and adapter.step.metadata is None
+    context = NS(all_moe_layers=["model.layers.2.moe", "model.layers.19.moe", "model.layers.20.moe"], moe_layer_index=0)
+    monkeypatch.setattr(stage, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(stage, "get_forward_context", lambda: context)
+    out = torch.empty(320, 4, 5120, dtype=torch.bfloat16)
+    mix = torch.empty(320, 4)
+    adapter.run(
+        torch.zeros_like(out), torch.zeros_like(mix), batch.positions, batch.positions, [], torch.empty(0), out, mix
+    )
+    assert context.moe_layer_index == 2
+    assert out[:129].eq(3).all() and out[129:257].eq(5).all() and not out[257:].any()
+    assert mix[:129].eq(7).all() and mix[129:257].eq(9).all() and not mix[257:].any()
+    seen = []
+
+    class Layer:
+        engram = None
+
+        def __init__(self, idx):
+            self.layer_idx = idx
+
+        def __call__(self, pos, h, m, scale, input_ids, *, next_layer, mhc_state):
+            seen.append(self.layer_idx)
+            return h + 1, m
+
+    model = adapter.model
+    model.end_layer = 40
+    model.layers = [Layer(i) for i in range(40)]
+    model.aux_hidden_state_layers = (0, 37, 38, 39)
+    aux = [torch.tensor(999)]
+    final, _, last = forward_consumer_tail(model, out, mix, batch.positions, batch.positions, torch.empty(0), aux)
+    assert seen == list(range(20, 40)) and last.layer_idx == 39
+    assert len(aux) == 4 and aux[0].item() == 999 and aux[1][:129].eq(20).all()
+    assert final[:129].eq(23).all() and final[129:257].eq(25).all()
+    assert pool.stats["resumed"] == 2 and pool.stats["rows"] == 257
+    adapter.finish()
+    assert sorted(pool.available) == [0, 1]
+
+
 @pytest.mark.parametrize("dp", [1, 8])
 def test_all_resumed_empty_early_stage(dp):
     batch, _ = batch_for()
@@ -466,8 +534,10 @@ def _chunk(batch, floor, offset, size):
 
 @pytest.mark.parametrize("block,length", [(64, 43000), (128, 43000), (64, 43008), (128, 43009), (128, 43135)])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
-def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, block, length, mode):
+@pytest.mark.parametrize("separate", [False, True])
+def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, block, length, mode, separate):
     adapter, _ = make_stage(monkeypatch, block=block)
+    adapter.separate_tail = separate
     pool, tables = make_pool(block, length, False)
     monkeypatch.setattr(stage, "get_kv_transfer_group", lambda: NS(connector_worker=NS(encoder_pool=pool)))
     pool.reserve("new", NS(encoder_received=True, remote_request_id="p", local_num_prompt_tokens=length))
@@ -494,17 +564,29 @@ def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, bl
     pos = 0
     for i, size in enumerate([100, total - 101, 1]):
         _chunk(batch, floor, pos, size)
+        if separate:
+            batch.req_ids = ["new"]
+            batch.num_reqs = 1
+            batch.num_tokens = size
+            batch.is_prefilling_np[0] = True
+            batch.num_computed_prefill_tokens_np[0] = floor + pos
+            batch.prefill_len_np[0] = length
+            batch.num_scheduled_tokens[0] = size
+            batch.query_start_loc_np = np.array([0, size], dtype=np.int32)
+            replay[0] = floor
         cached = NS(req_ids=["new"], new_block_ids=[delta if i == 1 else None])
         assert adapter.prepare_dispatch(batch, cached) == (i == 2)
         adapter.prepare(batch, mode, tables, torch.zeros(len(tables), 320), [], None, replay)
-        assert adapter.step.slots == {1: 0} and adapter.step.early.numel() == 5
+        row = 0 if separate else 1
+        assert adapter.step.slots == {row: 0} and adapter.step.early.numel() == (0 if separate else 5)
+        assert adapter.step.tail_only == separate
         assert not pool.available and not pool.ready
         h = torch.zeros(batch.num_tokens_after_padding, 4, 5120, dtype=torch.bfloat16)
         m = torch.zeros(batch.num_tokens_after_padding, 4)
         out, mix = torch.empty_like(h), torch.empty_like(m)
         adapter.run(h, m, batch.positions, batch.positions, [], torch.empty(0), out, mix)
-        assert torch.equal(out[1 : size + 1], pool.views["states"][0, pos : pos + size])
-        assert torch.equal(mix[1 : size + 1], pool.views["mix"][0, pos : pos + size])
+        assert torch.equal(out[row : size + row], pool.views["states"][0, pos : pos + size])
+        assert torch.equal(mix[row : size + row], pool.views["mix"][0, pos : pos + size])
         assert torch.all(out[adapter.step.early] == 1) and not out[batch.num_tokens :].any()
         pos += size
         if pos < total:

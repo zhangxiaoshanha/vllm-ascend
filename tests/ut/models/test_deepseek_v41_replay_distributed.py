@@ -264,6 +264,28 @@ def _distributed_replay_worker(rank, init_method):
                     stage.finish()
                     assert stage.step is None
                     dist.monitored_barrier(timeout=timedelta(seconds=30))
+            # Only a unanimous vote can remove the first 20 MoEs. Exercise
+            # idle peers and a peer needing normal replay on real Gloo ranks.
+            stage.separate_tail = True
+            for miss in (False, True, False):
+                batch.is_dummy = rank in (1, 2)
+                connector.set_disabled(batch.is_dummy)
+                selected = rank == 0 or (rank == 3 and not miss)
+                pool.ready = {"new": (0, 43000)} if selected else {}
+                stage.prepare(batch, CUDAGraphMode.PIECEWISE, (), None, [], None, np.array([42816]))
+                assert stage.step.tail_only == (not miss)
+                if miss:
+                    assert stage.step.counts.tolist() == [1, 192, 192, 192]
+                else:
+                    assert stage.step.metadata is None and not stage.step.early.numel()
+                    if batch.is_dummy:
+                        h = torch.ones(192, 1)
+                        m = torch.ones_like(h)
+                        stage.run(h, m, batch.positions, batch.positions, [], torch.empty(0), h, m)
+                        assert not h.any() and not m.any()
+                stage.finish()
+                dist.monitored_barrier(timeout=timedelta(seconds=30))
+            stage.separate_tail = False
             # A split handoff stays pinned while a peer runs an idle
             # forward with its connector disabled between chunks.
             from collections import Counter

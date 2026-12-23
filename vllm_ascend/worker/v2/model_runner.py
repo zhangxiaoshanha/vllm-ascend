@@ -980,6 +980,11 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
             self.vllm_config, includes_draft_vote=True
         ) and not requires_lmhead_dp_sync(self.vllm_config)
+        # Independent MC2 graph selection could leave an idle rank in FULL
+        # while its peers vote to omit the first twenty expert layers.
+        stage = getattr(self.model_state, "encoder_stage", None)
+        if getattr(stage, "separate_tail", False):
+            skip_dp_metadata_sync = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

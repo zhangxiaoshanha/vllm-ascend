@@ -26,10 +26,14 @@ PROTOCOL = 2
 ALIGNMENT = 2 * 1024 * 1024
 
 
+def handoff_trace_enabled() -> bool:
+    mode = envs.VLLM_ASCEND_HANDOFF_TRACE
+    return mode == "1" or (os.path.isabs(mode) and os.path.isfile(mode))
+
+
 def trace_handoff(stage: str, key: str, **fields) -> None:
     """Follow a local marker at event boundaries, including after repeated toggles."""
-    mode = envs.VLLM_ASCEND_HANDOFF_TRACE
-    if mode != "1" and not (os.path.isabs(mode) and os.path.isfile(mode)):
+    if not handoff_trace_enabled():
         return
     # D uses the original P ID. Keep request text, raw IDs and tickets out of logs.
     ref = hashlib.sha256(key.encode()).hexdigest()[:24]

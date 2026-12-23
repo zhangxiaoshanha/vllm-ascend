@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 request-level continuation at the Flash L19/L20 boundary."""
 
+import json
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
@@ -23,7 +24,7 @@ from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
-from .encoder_handoff import CUT, EncoderPool, replay_rows, trace_handoff
+from .encoder_handoff import CUT, EncoderPool, handoff_trace_enabled, replay_rows, trace_handoff
 
 
 class _EarlyAttnMetadata(ModelSpecificAttnMetadata):
@@ -62,6 +63,7 @@ class EncoderStep:
     counts: torch.Tensor | None
     metadata: dict | None = None
     dummy: bool = False
+    tail_only: bool = False
     # Only split requests need a nontrivial source interval or a longer lease.
     source_offsets: dict[int, int] = field(default_factory=dict)
     unfinished: set[int] = field(default_factory=set)
@@ -77,6 +79,9 @@ class EncoderStep:
         if self.early.numel() and not self.dummy:
             output.index_copy_(0, self.early, hidden)
             mix_out.index_copy_(0, self.early, mix)
+        self.load_boundary(output, mix_out)
+
+    def load_boundary(self, output, mix_out):
         assert self.pool is not None
         for row, slot in self.slots.items():
             begin, end = self.offsets[row : row + 2]
@@ -86,7 +91,7 @@ class EncoderStep:
             mix_out[begin:end].copy_(self.pool.views["mix"][slot, first : first + count])
 
 
-def coordinate_width(dp_size, chosen, early_width):
+def coordinate_width(dp_size, chosen, early_width, *, tail_eligible=False):
     """Match MRV2's DP dispatch decision, including local-only MC2 execution."""
     if dp_size == 1:
         return bool(chosen), None
@@ -96,12 +101,18 @@ def coordinate_width(dp_size, chosen, early_width):
         return bool(chosen), torch.full((dp_size,), early_width, dtype=torch.int32)
     group = get_dp_group()
     info = torch.zeros((2, dp_size), dtype=torch.int32)
-    info[0, group.rank_in_group] = int(bool(chosen))
+    # Bit 0 indicates actual handoff work. Bit 1 permits bypassing L0-L19
+    # on this rank, including a runtime-idle peer. Preserve every original
+    # width for a veto so fallback keeps the normal EP padding on all ranks.
+    info[0, group.rank_in_group] = int(bool(chosen)) | (int(tail_eligible) << 1)
     info[1, group.rank_in_group] = early_width
     dist.all_reduce(info, group=group.cpu_group)
     if early_width >= 0 and (info[1] < 0).any():
         raise RuntimeError("A DP peer rejected a discontinuous Flash encoder replay")
-    return bool(info[0].any()), info[1]
+    active = bool((info[0] & 1).any())
+    if active and bool((info[0] & 2).all()):
+        return True, None
+    return active, info[1]
 
 
 def make_step(batch, slots, pool, counts, dp_size):
@@ -186,8 +197,9 @@ def select_slots(batch, pool, replay, keeps_rows, continuations=None):
 
 
 class EncoderStage:
-    def __init__(self, model, config):
+    def __init__(self, model, config, *, separate_tail=False):
         self.model = model
+        self.separate_tail = separate_tail
         self.config = config
         self.step: EncoderStep | None = None
         self.export = None
@@ -241,6 +253,28 @@ class EncoderStage:
             meta = get_kv_transfer_group()._get_connector_metadata()
             pool.capture_batch(meta.encoder_exports, batch, tables, hidden, mix)
 
+    def _trace_batch(self, batch, mode, selected=0, tail_only=False):
+        if handoff_trace_enabled():
+            count = 0 if batch.is_dummy else batch.num_reqs
+            prompts = int(np.count_nonzero(batch.is_prefilling_np[:count])) if count else 0
+            logger.info(
+                "P8BATCH %s",
+                json.dumps(
+                    dict(
+                        dp=getattr(self.config.parallel_config, "data_parallel_index", 0),
+                        separate=self.separate_tail,
+                        mode=mode.name,
+                        prefill=prompts,
+                        decode=int(count - prompts),
+                        selected=selected,
+                        tail_only=bool(tail_only),
+                        rows=int(batch.num_tokens) if count else 0,
+                        idle=bool(batch.is_dummy),
+                    ),
+                    separators=(",", ":"),
+                ),
+            )
+
     def prepare(self, batch, mode, tables, slots, groups, cache_config, replay):
         if get_mrv2_in_profile_run():
             return
@@ -252,6 +286,7 @@ class EncoderStage:
                 self.export = pool, batch, tables
             return
         if mode == CUDAGraphMode.FULL:
+            self._trace_batch(batch, mode)
             # A one-token chunk may have been admitted as a decode.
             if (
                 self.continuations
@@ -277,11 +312,19 @@ class EncoderStage:
         early_width = batch.num_tokens_after_padding
         if chosen:
             early_width = max(1, batch.num_tokens - sum(int(batch.num_scheduled_tokens[i]) for i in chosen))
-        active, counts = coordinate_width(dp_size, chosen, early_width)
+        vote = self.separate_tail and (batch.is_dummy or len(chosen) == batch.num_reqs)
+        active, counts = coordinate_width(dp_size, chosen, early_width, tail_eligible=vote)
+        tail_only = active and vote and counts is None
+        self._trace_batch(batch, mode, len(chosen), tail_only)
         if not active:
             return
 
-        step = self.step = make_step(batch, chosen, pool, counts, dp_size)
+        if tail_only:
+            offsets = batch.query_start_loc_np[: batch.num_reqs + 1] if chosen else np.zeros(1, dtype=np.int32)
+            step = EncoderStep(pool, chosen, batch.positions[:0], offsets, counts, tail_only=True)
+        else:
+            step = make_step(batch, chosen, pool, counts, dp_size)
+        self.step = step
         if not chosen:
             return
         assert pool is not None
@@ -463,7 +506,11 @@ class EncoderStage:
 
         step = self.step
         compact = step is not None and bool(step.slots)
-        if compact:
+        if step is not None and step.tail_only:
+            # Keep the original L0 auxiliary output for DSpark. No early
+            # attention metadata, gather, encoder or scatter on any peer.
+            hidden = hidden[:0]
+        elif compact:
             hidden, mix, positions, ids = (x.index_select(0, step.early) for x in (hidden, mix, positions, ids))
             if step.dummy:
                 positions.zero_()
@@ -502,8 +549,23 @@ class EncoderStage:
                     if not any(f".layers.{i}." in f".{name}" for i in range(CUT)):
                         break
                     outer.moe_layer_index += 1
-        if compact:
+        if step is not None and step.tail_only:
+            if not step.slots:
+                # Runtime-idle rank has no slot but still runs the latter MoEs.
+                output.zero_()
+                mix_out.zero_()
+                return
+            end = int(step.offsets[-1])
+            output[end:].zero_()
+            mix_out[end:].zero_()
+            step.load_boundary(output, mix_out)
+        elif compact:
             step.merge(hidden, mix, output, mix_out)
+        else:
+            output.copy_(hidden)
+            mix_out.copy_(mix)
+            return
+        if compact:
             assert step.pool is not None
             for row, slot in step.slots.items():
                 rows = int(step.offsets[row + 1] - step.offsets[row])
@@ -524,9 +586,6 @@ class EncoderStage:
                         step.pool.remote_ids.get(slot),
                         step.source_offsets.get(row, 0) + rows,
                     )
-        else:
-            output.copy_(hidden)
-            mix_out.copy_(mix)
 
 
 @eager_break_during_capture

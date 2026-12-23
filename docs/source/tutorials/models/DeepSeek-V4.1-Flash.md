@@ -1558,6 +1558,33 @@ that includes that change to get the optimization with the same serving flags.
     one prompt per completions or chat completions request, with optional
     streaming. It never silently retries an ambiguous request.
 
+    **Experimental separate Tail batches (V4)**
+
+    Add `"encoder_handoff_separate_tail": true` to D's additional configuration
+    on every D rank. P and the proxy keep their existing configuration. Leave
+    `enable_prefill_hold` off and `prefill_schedule_interval` at 1. This option
+    selects a dedicated scheduler using the Core DP scheduling hooks from
+    `ebf0f0c00c`. Synchronous and asynchronous scheduling are supported.
+    All D ranks vote each step. When both kinds of work are ready, prompt
+    batches alternate with decode batches. A prompt batch can contain multiple
+    prompt tails, cache hits, ordinary prefills and split continuations.
+    Decode retains normal DSpark verification and FULL graph eligibility.
+
+    When all active ranks can restore every prompt row, each worker bypasses
+    L0 through L19 and resumes at L20. Idle peers participate in the remaining
+    expert layers. A missing ticket or an unsafe initial layout keeps the
+    existing encoder replay path for that step. Once a continuation has
+    skipped layers, discontinuous chunks still fail explicitly.
+
+    With the trace marker enabled, D emits `P8BATCH` JSON alongside request
+    traces. Check `separate`, `prefill`, `decode`, `selected`, `tail_only`,
+    `idle`, `rows` and graph `mode` per rank. A prompt step with
+    `tail_only=false` can still reuse individual handoffs. Correlate with
+    `D.resumed` and `D.no_read`. Compare with the default mixed scheduler
+    using the same checkpoint, graph buckets and workload. Include idle
+    peer work and the extra per-step CPU DP synchronization in measurements.
+    Setting the flag to false and restarting D restores mixed scheduling.
+
     Sixteen slots reserve about 163 MiB per worker at block size 64 or
     205 MiB at block size 128, including alignment headroom. Start with
     the cold prompt above and match `Flash resumed remote_request=` in the

@@ -56,6 +56,60 @@ WARM_PREFIX_BLOCKS = 5
 HIT_BOUNDARY_BLOCKS = 4
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_separate_tail_real_scheduler(monkeypatch, asynchronous, chunked):
+    from tests.ut.distributed.kv_transfer import kv_connector_utils as helpers
+    from vllm_ascend.core.dsv41_cache_only_scheduler import DeepseekV41AsyncTailScheduler, DeepseekV41TailScheduler
+
+    config = create_vllm_config(block_size=16)
+    init_none_hash(sha256)
+    monkeypatch.setattr(helpers, "_none_hash_initialized", True)
+    config.kv_transfer_config = None
+    config.scheduler_config.async_scheduling = asynchronous
+    if chunked:
+        config.scheduler_config.long_prefill_token_threshold = 12
+    cls = DeepseekV41AsyncTailScheduler if asynchronous else DeepseekV41TailScheduler
+    monkeypatch.setattr(helpers, "Scheduler", cls)
+    sched = helpers.create_scheduler(config, num_blocks=128)
+    reqs = [helpers.create_request(i, num_tokens=n, block_size=16) for i, n in enumerate((12, 18, 23))]
+    first, second, third = reqs
+    sched.add_request(first)
+    step = sched.schedule()
+    assert step.num_scheduled_tokens == {first.request_id: 12}
+    sched.update_from_output(step, create_model_runner_output([first]))
+    sched.add_request(second)
+    sched.add_request(third)
+    limit = sched.max_num_active_reqs
+    decode = sched.schedule()
+    assert decode.num_scheduled_tokens == {first.request_id: 1}
+    assert sched.max_num_active_reqs == limit
+    if not asynchronous:
+        sched.update_from_output(decode, create_model_runner_output([first]))
+    tail = sched.schedule()
+    expected = [12, 12] if chunked else [18, 23]
+    assert tail.num_scheduled_tokens == {second.request_id: expected[0], third.request_id: expected[1]}
+    if asynchronous:
+        # One older decode is in flight while the tail is scheduled.
+        sched.update_from_output(decode, create_model_runner_output([first]))
+    if chunked:
+        partial = create_model_runner_output([second, third])
+        partial.sampled_token_ids = [[], []]
+        sched.update_from_output(tail, partial)
+        continuation = sched.schedule()
+        assert continuation.num_scheduled_tokens == {first.request_id: 1}
+        sched.update_from_output(continuation, create_model_runner_output([first]))
+        tail = sched.schedule()
+        assert tail.num_scheduled_tokens == {second.request_id: 6, third.request_id: 11}
+    sched.update_from_output(tail, create_model_runner_output([second, third]))
+    together = sched.schedule()
+    assert together.num_scheduled_tokens == {req.request_id: 1 for req in reqs}
+    sched.update_from_output(together, create_model_runner_output(reqs))
+    assert [req.num_output_tokens for req in reqs] == [3 + int(chunked), 2, 2]
+    assert all(req.num_output_placeholders == 0 for req in reqs)
+    sched.shutdown()
+
+
 @pytest.fixture(autouse=True)
 def _preserve_global_kv_state():
     """Restore the KVCacheSpec registry and prefix-cache hash state on exit."""

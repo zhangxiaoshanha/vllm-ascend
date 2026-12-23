@@ -16,6 +16,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm_ascend.core.dsv41_cache_only_scheduler import (
     DeepseekV41CacheOnlyScheduler,
     DeepseekV41DecodeReplayScheduler,
+    DeepseekV41TailScheduler,
 )
 from vllm_ascend.models.deepseek_v41 import encoder_only_config
 from vllm_ascend.patch.platform import patch_dsv41_cache_only
@@ -266,6 +267,52 @@ def test_decode_replay_preserves_the_coordinated_prefill_step(monkeypatch, throt
     assert scheduler.schedule(throttle_prefills) is output
 
 
+def test_separate_tail_dp_phase_uses_global_votes_and_resets_on_idle():
+    ranks = [object.__new__(DeepseekV41TailScheduler) for _ in range(8)]
+    for tail, decode, idle, expected in [
+        (False, True, False, False),
+        (True, True, False, True),
+        (True, True, False, False),
+        (True, False, False, True),
+        (True, False, False, True),
+        (False, True, False, False),
+        (False, False, True, True),
+    ]:
+        rows = [[float(i == 0 and tail), float(i == 7 and decode)] for i in range(8)]
+        for sched in ranks:
+            sched.update_dp_state(rows, all_idle=idle)
+            assert sched._tail_step is expected
+
+
+def test_separate_tail_deferred_kv_and_capacity_restored_on_exception(monkeypatch):
+    sched = object.__new__(DeepseekV41TailScheduler)
+    sched.parallel_config = SimpleNamespace(data_parallel_size=8)
+    sched.kv_holding_waiting = [SimpleNamespace(ready=False)]
+    sched.waiting = sched.async_kv_waiting = []
+    sched._can_start_waiting = lambda req: req.ready
+    sched._needs_no_more_steps = lambda req: False
+    sched.running = [SimpleNamespace(is_prefill_chunk=False)]
+    sched.num_waiting_for_streaming_input = 0
+    sched.max_num_active_reqs = 2
+    assert sched.collect_dp_state() == (0, 1)
+    sched.kv_holding_waiting[0].ready = True
+    assert sched.collect_dp_state() == (1, 1)
+    sched.max_num_active_reqs = 1
+    assert sched.collect_dp_state() == (0, 1)
+    sched.running[0].is_prefill_chunk = True
+    assert sched.collect_dp_state() == (1, 0)
+    sched._tail_step = False
+
+    def fail(self, throttle):
+        assert self.max_num_active_reqs == 0
+        raise RuntimeError("test")
+
+    monkeypatch.setattr(Scheduler, "schedule", fail)
+    with pytest.raises(RuntimeError, match="test"):
+        sched.schedule()
+    assert sched.max_num_active_reqs == 1
+
+
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
 @pytest.mark.parametrize("block", [64, 128])
 def test_l19_handoff_retains_async_and_bounded_replay(role, block, monkeypatch):
@@ -298,6 +345,24 @@ def test_l19_handoff_retains_async_and_bounded_replay(role, block, monkeypatch):
         )
     encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
     assert cfg.scheduler_config.async_scheduling and cfg.cache_config.swa_bounded_replay
+    if role == "kv_consumer":
+        assert cfg.scheduler_config.scheduler_cls is None
+        ascend.encoder_handoff_separate_tail = True
+        for asynchronous in (False, True):
+            cfg.scheduler_config.scheduler_cls = None
+            cfg.scheduler_config.async_scheduling = asynchronous
+            encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+            cls = "DeepseekV41AsyncTailScheduler" if asynchronous else "DeepseekV41TailScheduler"
+            assert cfg.scheduler_config.scheduler_cls.endswith("." + cls)
+        cfg.scheduler_config.enable_prefill_hold = True
+        with pytest.raises(ValueError, match="prefill hold"):
+            encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+        cfg.scheduler_config.enable_prefill_hold = False
+        cfg.scheduler_config.scheduler_cls = "other.Scheduler"
+        with pytest.raises(ValueError, match="Tail scheduler"):
+            encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)
+        cfg.scheduler_config.scheduler_cls = None
+        ascend.encoder_handoff_separate_tail = False
     cfg.cache_config.enable_prefix_caching = False
     with pytest.raises(ValueError, match="prefix caching"):
         encoder_only_config._validate_dsv41_encoder_only_p_config(cfg, ascend)

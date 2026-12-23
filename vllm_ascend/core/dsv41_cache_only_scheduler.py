@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -69,3 +70,56 @@ class DeepseekV41DecodeReplayScheduler(AsyncScheduler):
             # Otherwise its mixed replay step interrupts Decode graphs on its peers.
             self.prefill_capacity_bound = False
         return super().schedule(throttle_prefills)
+
+
+class DeepseekV41TailScheduler(Scheduler):
+    """Separate D prompt work from autoregressive steps without splitting Core outputs.
+
+    EngineCore exchanges the two votes at the end of every DP step, including
+    idle ranks. Arrivals after that exchange wait for the next prompt turn.
+    """
+
+    _tail_step = True
+
+    def collect_dp_state(self):
+        decode = any(not req.is_prefill_chunk and not self._needs_no_more_steps(req) for req in self.running)
+        tail = any(req.is_prefill_chunk for req in self.running)
+        if not tail and len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs:
+            tail = any(
+                self._can_start_waiting(req)
+                for queue in (self.kv_holding_waiting, self.waiting, self.async_kv_waiting)
+                for req in queue
+            )
+        return (float(tail), float(decode))
+
+    def update_dp_state(self, scheduler_states, all_idle):
+        # Alternate only under contention. A rank without local work joins
+        # the chosen step via Core's normal runtime-idle forward.
+        tail = any(row[0] for row in scheduler_states)
+        decode = any(row[1] for row in scheduler_states)
+        self._tail_step = all_idle or not decode or (tail and not self._tail_step)
+
+    def _clip_prefill_chunk_end(self, request, num_computed_tokens, num_new_tokens):
+        # This hook runs before allocation for both continuing and new
+        # requests. Keep running decodes resident (including async drafts).
+        if request.status == RequestStatus.RUNNING and request.is_prefill_chunk != self._tail_step:
+            return 0
+        return super()._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self.parallel_config.data_parallel_size == 1:
+            self.update_dp_state([self.collect_dp_state()], all_idle=False)
+        if self._tail_step:
+            return super().schedule(False)
+        # Use Core's loads-only path. A local hit or a single-row final
+        # chunk must also wait, even when Core would pad it as a decode.
+        limit = self.max_num_active_reqs
+        self.max_num_active_reqs = 0
+        try:
+            return super().schedule(False)
+        finally:
+            self.max_num_active_reqs = limit
+
+
+class DeepseekV41AsyncTailScheduler(DeepseekV41TailScheduler, AsyncScheduler):
+    """Use Core's async placeholder accounting and update hooks unchanged."""
