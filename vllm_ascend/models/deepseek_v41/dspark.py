@@ -555,7 +555,11 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def compute_confidence(self, head_hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
         """Per-position acceptance probability for each drafted token."""
-        return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
+        # One NaN poisons every later survival score for this request. The AV
+        # allocator ranks float bits and can then admit more drafts than its
+        # budget. Zero the invalid probability before both ranking and D2H.
+        probs = torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
+        return torch.nan_to_num(probs, nan=0.0)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return self.model.get_draft_kv_cache_layer_names()

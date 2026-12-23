@@ -36,6 +36,23 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dspark_confidence_keeps_invalid_survival_scores_out_of_draft_ranking(dtype):
+    # Three leading NaNs poison 15 survival scores. Depending on the sign
+    # bit, they can rank above +inf or below every valid probability.
+    logits = torch.tensor([[0.0, -1.0, 1.0, -float("inf"), float("inf")]] * 4, dtype=dtype)
+    logits[:3, 0] = torch.tensor([float("nan"), -float("nan"), float("nan")], dtype=dtype)
+    model = SimpleNamespace(model=SimpleNamespace(confidence_head=lambda hidden, embed: hidden))
+    head = logits.flatten()
+    probs = DSparkDeepseekV41ForCausalLM.compute_confidence(model, head, torch.zeros_like(head)).view_as(logits)
+    expected = torch.sigmoid(logits)
+    expected[:3, 0] = 0.0
+    torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    survival = probs.float().cumprod(dim=1)
+    assert torch.count_nonzero(survival[:3]) == 0
+    assert torch.isfinite(survival).all()
+
+
 @pytest.mark.parametrize(
     ("deepgemm", "mode", "is_draft", "replicas"),
     [
