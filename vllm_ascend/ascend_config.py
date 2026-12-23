@@ -826,6 +826,7 @@ class AscendConfig:
     multistream_dsv4_dsa_overlap: bool = True
     dsv41_encoder_only_prefill: bool = False
     encoder_handoff_slots: int = Field(default=0, ge=0, strict=True)
+    encoder_handoff_wait_ms: int = Field(default=0, ge=0, strict=True)
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
@@ -971,6 +972,8 @@ class AscendConfig:
         vc = vllm_config
         if self.encoder_handoff_slots and not self.dsv41_encoder_only_prefill:
             raise ValueError("encoder_handoff_slots requires dsv41_encoder_only_prefill.")
+        if self.encoder_handoff_wait_ms and not self.encoder_handoff_slots:
+            raise ValueError("encoder_handoff_wait_ms requires positive encoder_handoff_slots.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

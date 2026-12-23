@@ -60,6 +60,102 @@ def test_short_hit_pressure_and_preemption_reuse():
     assert first["first"][0] == second["other"][0] and first["first"][1] != second["other"][1]
 
 
+@pytest.mark.parametrize("first_start", [0, 385])
+def test_reserve_before_first_chunk_and_release_unused_slot(first_start):
+    p = scheduler()
+    p._logged_mamba_allocation = True
+    p._exports, p._available, p._reserved, p._wait_since, p._wait_ms = {}, [0], {}, {}, 50
+    req = NS(request_id="x", kv_transfer_params={"do_remote_decode": True}, num_prompt_tokens=513)
+    for _ in range(2):
+        assert p.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert p._available == [0]
+    p.update_state_after_alloc(req, None, 0)
+    assert p._reserved == {"x": 0} and not p._available
+    new = NS(req_id="x", prompt_token_ids=[1] * 513, num_computed_tokens=first_start)
+    step = NS(
+        scheduled_new_reqs=[new],
+        scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
+        num_scheduled_tokens={"x": 128},
+        finished_req_ids=set(),
+        preempted_req_ids=None,
+    )
+    assert not p.build_connector_meta(step).encoder_exports
+    if first_start == 0:
+        assert p._reserved == {"x": 0}
+        step.scheduled_new_reqs = []
+        step.preempted_req_ids = {"x"}
+        step.num_scheduled_tokens.clear()
+        p.build_connector_meta(step)
+    assert p._available == [0] and not p._reserved and not p._exports
+
+
+def test_timeout_allows_bounded_replay_without_stealing_slot(monkeypatch):
+    p = scheduler()
+    p._logged_mamba_allocation = True
+    p._exports, p._available, p._reserved, p._wait_since, p._wait_ms = {}, [], {"first": 0}, {}, 50
+    req = NS(request_id="slow", kv_transfer_params={"do_remote_decode": True}, num_prompt_tokens=513)
+    now = 0.0
+    monkeypatch.setattr(mc, "monotonic", lambda: now)
+    assert p.get_num_new_matched_tokens(req, 0) == (None, False)
+    now = 0.04
+    assert p.get_num_new_matched_tokens(req, 0) == (None, False)
+    now = 0.051
+    assert p.get_num_new_matched_tokens(req, 0) == (0, False)
+    p.update_state_after_alloc(req, None, 0)
+    assert not p._wait_since and p._reserved == {"first": 0}
+    p._waiting_lengths["slow"] = 513
+    p._try_export("slow", 384, {"slow": 129})
+    assert not p._exports and not p._waiting_lengths and not p._available
+    # A reserved slot remains private through earlier chunks.
+    p._waiting_lengths["first"] = 513
+    p._try_export("first", 384, {"first": 129})
+    assert p._exports["first"].slot == 0 and not p._reserved
+    assert p.get_num_new_matched_tokens(req, 0) == (None, False)
+    with patch.object(mc.MooncakePullConnectorScheduler, "request_finished", return_value=(False, None)):
+        req.prompt_token_ids = [1] * 513
+        p.request_finished(req, ())
+    assert not p._wait_since and not p._available
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_prompt_tokens": 256},
+        {"skip_reading_external_kv": True},
+        {"kv_transfer_params": None},
+        {"kv_transfer_params": {"do_virtual": True, "do_remote_decode": True}},
+    ],
+)
+def test_admission_bypasses_ineligible_requests(overrides):
+    p = scheduler()
+    p._exports, p._available, p._reserved, p._wait_since, p._wait_ms = {}, [], {}, {}, 50
+    req = NS(request_id="x", kv_transfer_params={"do_remote_decode": True}, num_prompt_tokens=513)
+    vars(req).update(overrides)
+    assert p.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert not p._wait_since
+
+
+@pytest.mark.parametrize("ticket", [False, True])
+def test_no_external_read_ack_and_trace_once(ticket, monkeypatch):
+    d = scheduler()
+    d._logged_mamba_allocation = True
+    d._recving_thread, d._heartbeat_thread = Mock(), None
+    trace = Mock()
+    monkeypatch.setattr(mc, "trace_handoff", trace)
+    params = dict(handoff(), do_remote_prefill=True)
+    if ticket:
+        params["encoder_ticket"] = [1]
+    req = NS(request_id="local", kv_transfer_params=params)
+    assert d.get_num_new_matched_tokens(req, 384) == (0, False)
+    for _ in range(2):
+        d.update_state_after_alloc(req, None, 0)
+    d._recving_thread.add_request.assert_called_once_with("producer", 15, "abc")
+    assert not d._reqs_need_recv
+    trace.assert_called_once_with(
+        "D.no_read", "abc", dp=0, received=ticket, external=0, lookup_local=384, remote_cached=384
+    )
+
+
 def test_slot_lease_follows_delayed_ack():
     p = scheduler()
     p._exports = {}
@@ -403,6 +499,45 @@ def test_trace_reopens_without_restarting_or_resetting_the_pool(monkeypatch, tmp
             assert not lines[0]["received"] and not lines[1]["attached"]
         else:
             assert not lines
+
+
+def test_round_audit_distinguishes_capacity_from_zero_external(tmp_path):
+    report = runpy.run_path(str(Path(__file__).resolve().parents[6] / "tools/check_encoder_handoff.py"))["check_round"]
+    events = [
+        ("a", "P.admit", dict(reserved=True, waited_ms=0)),
+        ("a", "P.capture", dict(length=513)),
+        ("a", "P.issue", dict(issued=True, budget_ms=50, length=513, mono_ns=100, rows=129)),
+        ("a", "P.release", dict(reason="finished_sending", mono_ns=500)),
+        ("a", "D.ticket", dict(received=True)),
+        ("a", "D.dispatch", dict(external=512, parsed=True, attached=True)),
+        ("a", "D.reserve", dict(accepted=True)),
+        ("a", "D.read", dict(valid=True)),
+        ("a", "D.ready", dict(published=True, failed=False, cancelled=False)),
+        ("a", "D.resumed", dict(rows=129)),
+        ("b", "P.wait", dict(budget_ms=50)),
+        ("b", "P.admit", dict(reserved=False, waited_ms=51)),
+        ("b", "P.skip", dict(reason="capacity")),
+        ("b", "P.issue", dict(issued=False, budget_ms=50, length=513)),
+        ("b", "D.ticket", dict(received=False)),
+        ("b", "D.dispatch", dict(external=512, parsed=False, attached=False)),
+        ("c", "P.admit", dict(reserved=True, waited_ms=0)),
+        ("c", "P.capture", dict(length=513)),
+        ("c", "P.issue", dict(issued=True, budget_ms=50, length=513, mono_ns=100)),
+        ("c", "P.release", dict(reason="finished_sending", mono_ns=300)),
+        ("c", "D.no_read", dict(external=0, received=True)),
+    ]
+    log = tmp_path / "round.log"
+    lines = ["P8TRACE " + json.dumps(dict(ref=k, stage=name, dp=0, **values)) for k, name, values in events]
+    log.write_text("\n".join(reversed(lines)))
+    assert report([log], 3, 2, 1024, 50)
+    assert not report([log], 3, 2, 1024, 0)
+    assert not report([log], 3, 2, 512, 50)
+    for missing in ("D.no_read", "P.release", "D.ticket", "D.resumed", "P.wait"):
+        log.write_text("\n".join(line for line in lines if missing not in line))
+        assert not report([log], 3, 2, 1024, 50)
+    log.write_text("\n".join(lines + lines[:1]))
+    with pytest.raises(ValueError, match="duplicate"):
+        report([log], 3, 2, 1024, 50)
 
 
 def test_delayed_export_uses_actual_overlap_and_never_publishes_a_partial_tail():

@@ -24,7 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -33,6 +33,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_vllm_config,
 )
+from vllm_ascend.core.dsv41_cache_only_scheduler import DeepseekV41CacheOnlyScheduler
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -76,6 +77,83 @@ def _preserve_global_kv_state():
         kv_cache_utils.NONE_HASH = none_hash
     elif hasattr(kv_cache_utils, "NONE_HASH"):
         del kv_cache_utils.NONE_HASH
+
+
+def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
+    """A single P slot must limit same-step admission and progress on an idle ACK."""
+    monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
+    name = "TestFlashHandoff"
+    KVConnectorFactory.register_connector(
+        name,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only",
+        "DeepseekV41EncoderOnlyPullConnector",
+    )
+    config = create_vllm_config(
+        block_size=64, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role="kv_producer")
+    )
+    config.additional_config.update(
+        dsv41_encoder_only_prefill=True, encoder_handoff_slots=1, encoder_handoff_wait_ms=5000
+    )
+    config.cache_config.swa_bounded_replay = True
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.model_config.hf_config.compress_ratios = [1, 2]
+    full = AscendMLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    swa = AscendSlidingWindowMLASpec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=128, bounded_replay=True
+    )
+    groups = [KVCacheGroupSpec(["full"], full), KVCacheGroupSpec(["swa"], swa, enable_kv_transfer=False)]
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        groups = [
+            KVCacheGroup(g.kv_cache_specs, g.manager_config, g.block_size, enable_kv_transfer=g.enable_kv_transfer)
+            for g in groups
+        ]
+    plan = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups)
+    plan.kv_transfer_config = config.kv_transfer_config
+    config.cache_config.num_gpu_blocks = plan.num_blocks
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    block, size = resolve_kv_cache_block_sizes(plan, config)
+    plan.hash_block_size = size
+    scheduler = DeepseekV41CacheOnlyScheduler(
+        config, plan, StructuredOutputManager(config), block_size=block, hash_block_size=size
+    )
+    p = scheduler.connector.connector_scheduler
+    p._sending_thread = MagicMock()
+    p._sending_thread.get_and_clear_finished_requests.return_value = set()
+    requests = {}
+    for i, key in enumerate(("first", "second")):
+        req = Request(
+            request_id=key,
+            prompt_token_ids=[1 + i] * 385,
+            pooling_params=None,
+            sampling_params=SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": {"do_remote_decode": True}}),
+            block_hasher=get_request_block_hasher(size, sha256, config.num_hash_lookahead_tokens),
+        )
+        scheduler.add_request(req)
+        requests[key] = req
+    for key in requests:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {key: 385}
+        assert set(step.kv_connector_metadata.encoder_exports) == {key}
+        result = create_model_runner_output([requests[key]])
+        result.sampled_token_ids = [[]]
+        scheduler.update_from_output(step, result)
+        assert key in p._reqs_need_send and not p._available
+        idle = scheduler.schedule()
+        assert not idle.num_scheduled_tokens
+        idle_result = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput())
+        scheduler.update_from_output(idle, idle_result)
+        assert not p._available and key in p._reqs_need_send
+        idle = scheduler.schedule()
+        assert not idle.num_scheduled_tokens
+        p._sending_thread.get_and_clear_finished_requests.return_value = {key}
+        scheduler.update_from_output(idle, idle_result)
+        p._sending_thread.get_and_clear_finished_requests.return_value = set()
+        assert idle_result.kv_connector_output is None
+        assert p._available == [0] and key not in scheduler.requests
+    assert not p._wait_since and not p._reserved
 
 
 @pytest.mark.parametrize("block_size", [128, 64])

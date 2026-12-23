@@ -9,6 +9,7 @@ import json
 import os
 from collections import Counter
 from dataclasses import dataclass
+from time import monotonic_ns
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,8 @@ def trace_handoff(stage: str, key: str, **fields) -> None:
         return
     # D uses the original P ID. Keep request text, raw IDs and tickets out of logs.
     ref = hashlib.sha256(key.encode()).hexdigest()[:24]
+    if stage in ("P.issue", "P.release"):
+        fields["mono_ns"] = monotonic_ns()
     logger.info("P8TRACE %s", json.dumps(dict(ref=ref, stage=stage, **fields), separators=(",", ":")))
 
 

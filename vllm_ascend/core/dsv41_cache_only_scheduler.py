@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -40,6 +42,13 @@ class DeepseekV41CacheOnlyScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         if any(model_runner_output.sampled_token_ids):
             raise RuntimeError("A DeepSeek V4.1 cache-only producer returned sampled tokens.")
+
+        # no_forward() drops empty worker KV outputs. Mooncake ACKs arrive
+        # on the scheduler, so an idle producer still needs the connector
+        # update to drain them. Never mutate Core's shared empty result.
+        if not model_runner_output.req_ids and model_runner_output.kv_connector_output is None and self.connector:
+            model_runner_output = copy(model_runner_output)
+            model_runner_output.kv_connector_output = KVConnectorOutput()
 
         # The Core consumes runner output after the KV-ready event. Reuse its
         # prompt-completion path and keep the flag scoped to this scheduler step.

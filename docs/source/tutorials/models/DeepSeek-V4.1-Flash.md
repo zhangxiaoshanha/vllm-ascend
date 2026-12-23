@@ -1491,7 +1491,7 @@ that includes that change to get the optimization with the same serving flags.
     for the entire replay interval. With 43,000 prompt tokens this interval
     contains 184 rows for block size 64 or 248 for block size 128. D restores
     the original row order before L20, which retains the usual replay and
-    sampling layout. Later decoder layers rebuild their own SWA. A producer
+    sampling layout. Later decoder layers rebuild their own SWA. By default a producer
     reserves its slot when a scheduled chunk first overlaps this interval
     and retains it until the original Pull lease is released. D pins a local
     slot across consecutive replay chunks. Each chunk reads its own L19 rows.
@@ -1499,6 +1499,24 @@ that includes that change to get the optimization with the same serving flags.
     caches on the final chunk, including any newly allocated last page.
     Idle data-parallel ranks participate in width coordination with their
     connector disabled when a busy rank runs a coordinated mixed step.
+
+    If P frequently reports `P.skip` with `reason=capacity`, try
+    `"encoder_handoff_wait_ms": 50` on P. This experimental setting reserves a
+    local export slot on successful KV allocation. While the pool is full,
+    the scheduler retries eligible requests on subsequent passes. The first
+    blocked lookup starts the budget. Once it expires the request may proceed
+    and try again at the tail, with bounded replay on a miss. Scheduling and
+    queue delays can exceed the budget. This does not reserve a remote D slot.
+    Check TTFT as well as reuse, since holding slots across chunks can reduce
+    throughput. Set the budget to zero to restore late allocation.
+
+    For an isolated KEEP run, enable `VLLM_ASCEND_HANDOFF_TRACE` on both
+    hosts, drain all transfers and run `python tools/check_encoder_handoff.py
+    --round --expected N --tickets T --external X --wait-ms 50 p.log d.log`.
+    Use proxy deltas for total requests (N) and received tickets (T), including
+    probes. X is the D external KV token delta across all ranks. A `D.no_read`
+    event means the scheduler allocated zero external tokens. Disable tracing
+    before timing runs.
 
     Sixteen slots reserve about 163 MiB per worker at block size 64 or
     205 MiB at block size 128, including alignment headroom. Start with
