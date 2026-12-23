@@ -241,12 +241,11 @@ class EngramModelState(AscendModelState):
                 NUM_GROUPS=cacheable_groups.numel(),
                 BLOCK=1024,
             )
-        # Runtime idle replicas join the real step. A standalone warmup
-        # or graph capture must never introduce a DP collective.
-        if (
-            self.encoder_stage is not None
-            and not for_capture
-            and (not input_batch.is_dummy or self.is_runtime_idle_dp_run)
+        # Core also sets for_capture on a runtime-idle FULL replay to
+        # refresh graph buffers. Count it alongside active peers, while
+        # keeping standalone warmup and graph capture out of DP steps.
+        if self.encoder_stage is not None and (
+            self.is_runtime_idle_dp_run or (not for_capture and not input_batch.is_dummy)
         ):
             # Only the early layers compact. L20+ keeps the original replay floor,
             # slots, padding and (where enabled) independent decoder replay plan.

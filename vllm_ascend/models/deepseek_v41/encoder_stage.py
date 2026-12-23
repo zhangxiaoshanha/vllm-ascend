@@ -201,6 +201,7 @@ class EncoderStage:
         self.model = model
         self.separate_tail = separate_tail
         self.config = config
+        self._batch_step = 0
         self.step: EncoderStep | None = None
         self.export = None
         self.early_groups = None
@@ -254,6 +255,10 @@ class EncoderStage:
             pool.capture_batch(meta.encoder_exports, batch, tables, hidden, mix)
 
     def _trace_batch(self, batch, mode, selected=0, tail_only=False):
+        # Core executes one forward per live DP rank, including idle peers.
+        # Count those forwards even while the trace marker is absent. This
+        # keeps a shared ordinal without an extra per-step collective.
+        self._batch_step += 1
         if handoff_trace_enabled():
             count = 0 if batch.is_dummy else batch.num_reqs
             prompts = int(np.count_nonzero(batch.is_prefilling_np[:count])) if count else 0
@@ -261,7 +266,9 @@ class EncoderStage:
                 "P8BATCH %s",
                 json.dumps(
                     dict(
+                        step=self._batch_step,
                         dp=getattr(self.config.parallel_config, "data_parallel_index", 0),
+                        dp_size=self.config.parallel_config.data_parallel_size,
                         separate=self.separate_tail,
                         mode=mode.name,
                         prefill=prompts,

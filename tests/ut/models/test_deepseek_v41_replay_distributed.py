@@ -286,6 +286,10 @@ def _distributed_replay_worker(rank, init_method):
                 stage.finish()
                 dist.monitored_barrier(timeout=timedelta(seconds=30))
             stage.separate_tail = False
+            # Every active and idle peer must have the same forward ordinal.
+            ordinals = [None] * dist.get_world_size()
+            dist.all_gather_object(ordinals, stage._batch_step)
+            assert ordinals == [12] * dist.get_world_size()
             # A split handoff stays pinned while a peer runs an idle
             # forward with its connector disabled between chunks.
             from collections import Counter

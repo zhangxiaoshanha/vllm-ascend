@@ -319,3 +319,17 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     assert captured["model_specific_attn_metadata"] is not None
     expected = torch.tensor([12, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
     torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
+
+    # Core flags both startup capture and runtime-idle FULL as for_capture.
+    # Only the live dummy participates in the cross-rank batch audit.
+    calls = []
+    state.encoder_stage = SimpleNamespace(prepare=lambda *args: calls.append(args[1]))
+    batch.is_dummy = True
+    state.is_runtime_idle_dp_run = False
+    state.prepare_attn(batch, CUDAGraphMode.FULL, (), slots, [], None, for_capture=True)
+    state.prepare_attn(batch, CUDAGraphMode.NONE, (), slots, [], None)
+    assert not calls
+    state.is_runtime_idle_dp_run = True
+    state.prepare_attn(batch, CUDAGraphMode.FULL, (), slots, [], None, for_capture=True)
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE]

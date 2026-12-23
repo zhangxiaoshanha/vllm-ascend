@@ -80,15 +80,29 @@ class DeepseekV41TailScheduler(Scheduler):
     """
 
     _tail_step = True
+    _decode_budget_bound = False
+
+    def _needs_tail(self, req: Request) -> bool:
+        if not self._can_start_waiting(req):
+            return False
+        # A new Mooncake pull can be issued alongside decode. Core decides
+        # whether an external read is needed after its local prefix lookup.
+        # A local hit clipped below is requeued in deferred_waiting. A
+        # completed (or failed) read is already in kv_holding_waiting.
+        return (
+            self._decode_budget_bound
+            or self.connector is None
+            or req in self.deferred_waiting
+            or req.skip_reading_external_kv
+            or not self.connector.may_load_async(req)
+        )
 
     def collect_dp_state(self):
         decode = any(not req.is_prefill_chunk and not self._needs_no_more_steps(req) for req in self.running)
         tail = any(req.is_prefill_chunk for req in self.running)
         if not tail and len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs:
-            tail = any(
-                self._can_start_waiting(req)
-                for queue in (self.kv_holding_waiting, self.waiting, self.async_kv_waiting)
-                for req in queue
+            tail = any(self._can_start_waiting(req) for req in self.kv_holding_waiting) or any(
+                self._needs_tail(req) for queue in (self.waiting, self.async_kv_waiting) for req in queue
             )
         return (float(tail), float(decode))
 
@@ -100,25 +114,30 @@ class DeepseekV41TailScheduler(Scheduler):
         self._tail_step = all_idle or not decode or (tail and not self._tail_step)
 
     def _clip_prefill_chunk_end(self, request, num_computed_tokens, num_new_tokens):
-        # This hook runs before allocation for both continuing and new
-        # requests. Keep running decodes resident (including async drafts).
-        if request.status == RequestStatus.RUNNING and request.is_prefill_chunk != self._tail_step:
+        # Core bypasses this hook for async loads. Block only real compute,
+        # including a waiting local hit padded to a single decode quantum.
+        prefill = request.status != RequestStatus.RUNNING or request.is_prefill_chunk
+        if prefill != self._tail_step:
             return 0
         return super()._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.parallel_config.data_parallel_size == 1:
             self.update_dp_state([self.collect_dp_state()], all_idle=False)
-        if self._tail_step:
-            return super().schedule(False)
-        # Use Core's loads-only path. A local hit or a single-row final
-        # chunk must also wait, even when Core would pad it as a decode.
-        limit = self.max_num_active_reqs
-        self.max_num_active_reqs = 0
-        try:
-            return super().schedule(False)
-        finally:
-            self.max_num_active_reqs = limit
+        output = super().schedule(False)
+        self._decode_budget_bound = False
+        if not self._tail_step and (self.waiting or self.async_kv_waiting):
+            # If decode exhausted Core's budget before the prefix lookup
+            # or draft padding, give the queue a turn to avoid starvation.
+            spec = self.vllm_config.speculative_config
+            slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+            used = output.total_num_scheduled_tokens
+            remaining = min(
+                self.max_num_scheduled_tokens - used,
+                self.scheduler_config.max_num_batched_tokens - used - (len(output.num_scheduled_tokens) + 1) * slots,
+            )
+            self._decode_budget_bound = remaining < 1 + self.num_spec_tokens
+        return output
 
 
 class DeepseekV41AsyncTailScheduler(DeepseekV41TailScheduler, AsyncScheduler):

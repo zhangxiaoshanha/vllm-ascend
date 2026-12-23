@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU invariants of Flash encoder handoff, independent of CANN kernels."""
 
+import json
 from contextlib import nullcontext
 from dataclasses import make_dataclass
 from types import SimpleNamespace as NS
@@ -161,6 +162,28 @@ def make_stage(monkeypatch, dp=1, block=64):
     adapter = stage.EncoderStage(model, cfg)
     adapter.early_groups = []
     return adapter, pool
+
+
+def test_batch_ordinal_includes_idle_full_and_marker_gaps(monkeypatch):
+    adapter, pool = make_stage(monkeypatch)
+    adapter.separate_tail = True
+    pool.ready.clear()
+    batch, replay = batch_for()
+    emitted = []
+    enabled = iter([True, False, True])
+    monkeypatch.setattr(stage, "handoff_trace_enabled", lambda: next(enabled))
+    monkeypatch.setattr(stage.logger, "info", lambda fmt, value: emitted.append(json.loads(value)))
+    for profile, idle, mode in [
+        (True, True, CUDAGraphMode.NONE),
+        (False, True, CUDAGraphMode.FULL),
+        (False, True, CUDAGraphMode.NONE),
+        (False, False, CUDAGraphMode.PIECEWISE),
+    ]:
+        monkeypatch.setattr(stage, "get_mrv2_in_profile_run", lambda profile=profile: profile)
+        batch.is_dummy = idle
+        adapter.prepare(batch, mode, (), None, [], None, replay)
+        adapter.finish()
+    assert [(e["step"], e["dp"], e["dp_size"], e["idle"]) for e in emitted] == [(1, 0, 1, True), (3, 0, 1, False)]
 
 
 @pytest.mark.parametrize(

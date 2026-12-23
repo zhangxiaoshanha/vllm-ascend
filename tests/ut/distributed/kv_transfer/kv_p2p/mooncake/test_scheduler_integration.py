@@ -133,9 +133,7 @@ def _preserve_global_kv_state():
         del kv_cache_utils.NONE_HASH
 
 
-@pytest.mark.parametrize("joint", [False, True])
-def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
-    """A single P slot must limit same-step admission and progress on an idle ACK."""
+def _flash_scheduler(monkeypatch, scheduler_cls, role, joint, asynchronous, dspark=False):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
     name = "TestFlashHandoff"
     KVConnectorFactory.register_connector(
@@ -144,7 +142,10 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
         "DeepseekV41EncoderOnlyPullConnector",
     )
     config = create_vllm_config(
-        block_size=64, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role="kv_producer")
+        block_size=64,
+        kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role=role),
+        speculative_method="dspark" if dspark else None,
+        num_speculative_tokens=NUM_SPECULATIVE_TOKENS,
     )
     feedback = MagicMock()
     monkeypatch.setattr(
@@ -154,10 +155,11 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
     config.additional_config.update(
         dsv41_encoder_only_prefill=True,
         encoder_handoff_slots=1,
-        encoder_handoff_wait_ms=0 if joint else 5000,
+        encoder_handoff_wait_ms=0 if joint or role == "kv_consumer" else 5000,
+        encoder_handoff_separate_tail=role == "kv_consumer",
         encoder_handoff_coordinator="http://localhost:18700" if joint else "",
     )
-    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.async_scheduling = asynchronous
     config.cache_config.swa_bounded_replay = True
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.model_config.hf_config.compress_ratios = [1, 2]
@@ -180,8 +182,99 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
     init_none_hash(sha256)
     block, size = resolve_kv_cache_block_sizes(plan, config)
     plan.hash_block_size = size
-    scheduler = DeepseekV41CacheOnlyScheduler(
-        config, plan, StructuredOutputManager(config), block_size=block, hash_block_size=size
+    scheduler = scheduler_cls(config, plan, StructuredOutputManager(config), block_size=block, hash_block_size=size)
+    return scheduler, config, size, feedback
+
+
+@pytest.mark.parametrize("asynchronous,dspark", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("case", ["remote", "no_ticket", "local_hit", "full_budget", "limited_loads"])
+def test_separate_tail_pulls_during_decode(monkeypatch, asynchronous, dspark, case):
+    from vllm.v1.request import RequestStatus
+
+    from vllm_ascend.core.dsv41_cache_only_scheduler import DeepseekV41AsyncTailScheduler, DeepseekV41TailScheduler
+    from vllm_ascend.models.deepseek_v41.encoder_handoff import TAG_BYTES, Ticket
+
+    cls = DeepseekV41AsyncTailScheduler if asynchronous else DeepseekV41TailScheduler
+    sched, config, size, _ = _flash_scheduler(monkeypatch, cls, "kv_consumer", False, asynchronous, dspark)
+    decode_width = 1 + (NUM_SPECULATIVE_TOKENS if dspark else 0)
+    d = sched.connector.connector_scheduler
+    d._recving_thread = MagicMock()
+    d._heartbeat_thread = MagicMock()
+    if case == "limited_loads":
+        config.scheduler_config.max_num_inflight_kv_loads = 1
+
+    def request(key, token, params):
+        return Request(
+            request_id=key,
+            prompt_token_ids=[token] * 513,
+            pooling_params=None,
+            sampling_params=SamplingParams(max_tokens=32, extra_args={"kv_transfer_params": params}),
+            block_hasher=get_request_block_hasher(size, sha256, config.num_hash_lookahead_tokens),
+        )
+
+    try:
+        active = request("active", 1, {})
+        sched.add_request(active)
+        for count in (513, decode_width):
+            step = sched.schedule()
+            assert step.num_scheduled_tokens == {"active": count}
+            sched.update_from_output(step, create_model_runner_output([active]))
+        # A prefill would win the alternating vote now. A cold READ must not.
+        params = dict(
+            do_remote_prefill=True,
+            do_remote_decode=False,
+            remote_request_id="p-new",
+            remote_block_ids=(list(range(1, 9)), []),
+            remote_engine_id="test",
+            remote_host="127.0.0.1",
+            remote_port=10000,
+            remote_kv_lease_duration=d._kv_lease_duration,
+            remote_num_prompt_tokens=513,
+            remote_num_cached_tokens=512,
+            remote_tp_size=1,
+            remote_dcp_size=1,
+            remote_pcp_size=1,
+        )
+        new = request("new", 1 if case in ("local_hit", "full_budget") else 2, params)
+        if case != "no_ticket":
+            new.kv_transfer_params["encoder_ticket"] = Ticket(0, "aa" * TAG_BYTES, 513).encode(
+                params, new.prompt_token_ids
+            )
+        if case == "full_budget":
+            sched.max_num_scheduled_tokens = decode_width
+        sched.add_request(new)
+        assert sched.collect_dp_state() == (0, 1)
+        step = sched.schedule()
+        assert step.num_scheduled_tokens == {"active": decode_width}
+        sched.update_from_output(step, create_model_runner_output([active]))
+        if case in ("local_hit", "full_budget"):
+            assert not step.kv_connector_metadata.requests
+            sched.max_num_scheduled_tokens = 1024
+        else:
+            meta = step.kv_connector_metadata.requests["new"]
+            assert meta.num_external_tokens == 512
+            assert (meta.encoder_ticket is not None) == (case != "no_ticket")
+            assert new.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            assert sched.collect_dp_state() == (0, 1)
+            pending = sched.schedule()
+            assert pending.num_scheduled_tokens == {"active": decode_width}
+            assert not pending.kv_connector_metadata.requests
+            sched.update_from_output(pending, create_model_runner_output([active], finished_recving={"new"}))
+        assert sched.collect_dp_state() == (1, 1)
+        replay = sched.schedule()
+        assert replay.num_scheduled_tokens == {"new": 129}
+        assert new.replay_start == 384
+        sched.update_from_output(replay, create_model_runner_output([new]))
+        assert sched.schedule().num_scheduled_tokens == {"active": decode_width, "new": decode_width}
+    finally:
+        sched.shutdown()
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
+    """A single P slot must limit same-step admission and progress on an idle ACK."""
+    scheduler, config, size, feedback = _flash_scheduler(
+        monkeypatch, DeepseekV41CacheOnlyScheduler, "kv_producer", joint, True
     )
     p = scheduler.connector.connector_scheduler
     p._sending_thread = MagicMock()

@@ -304,7 +304,7 @@ def test_separate_tail_deferred_kv_and_capacity_restored_on_exception(monkeypatc
     sched._tail_step = False
 
     def fail(self, throttle):
-        assert self.max_num_active_reqs == 0
+        assert self.max_num_active_reqs == 1
         raise RuntimeError("test")
 
     monkeypatch.setattr(Scheduler, "schedule", fail)

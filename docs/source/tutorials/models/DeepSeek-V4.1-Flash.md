@@ -1568,6 +1568,9 @@ that includes that change to get the optimization with the same serving flags.
     All D ranks vote each step. When both kinds of work are ready, prompt
     batches alternate with decode batches. A prompt batch can contain multiple
     prompt tails, cache hits, ordinary prefills and split continuations.
+    A new remote request can start its asynchronous KV load alongside an
+    existing decode. A completed load or a local hit then gets a prompt
+    turn. Core still enforces its admission, token and KV load limits.
     Decode retains normal DSpark verification and FULL graph eligibility.
 
     When all active ranks can restore every prompt row, each worker bypasses
@@ -1577,7 +1580,12 @@ that includes that change to get the optimization with the same serving flags.
     skipped layers, discontinuous chunks still fail explicitly.
 
     With the trace marker enabled, D emits `P8BATCH` JSON alongside request
-    traces. Check `separate`, `prefill`, `decode`, `selected`, `tail_only`,
+    traces. Group by `step` within a single uninterrupted trace window.
+    This forward ordinal counts runtime-idle peers, including FULL replay,
+    and advances even with logging off. It resets on worker restart. Expect
+    each `dp` in `0..dp_size-1` exactly once per step. In separate mode,
+    active ranks must agree on the phase and all peers must agree on graph
+    mode and encoder bypass. Check `separate`, `prefill`, `decode`, `selected`, `tail_only`,
     `idle`, `rows` and graph `mode` per rank. A prompt step with
     `tail_only=false` can still reuse individual handoffs. Correlate with
     `D.resumed` and `D.no_read`. Compare with the default mixed scheduler
