@@ -349,6 +349,9 @@ class EncoderStage:
                 continue
             chosen[row] = slot
             if end == length:
+                trace_handoff(
+                    "D.restore", pool.remote_ids.get(slot, key), slot=slot, copies=len(plan), split=cursor is not None
+                )
                 copies.extend(plan)
         return chosen, copies
 
@@ -513,6 +516,7 @@ class EncoderStage:
                     trace_handoff(
                         "D.resumed",
                         step.pool.remote_ids.get(slot, ""),
+                        slot=slot,
                         rows=int(step.source_offsets.get(row, 0)) + rows,
                     )
                     logger.debug(

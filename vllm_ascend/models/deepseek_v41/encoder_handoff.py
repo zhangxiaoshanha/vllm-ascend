@@ -33,7 +33,7 @@ def trace_handoff(stage: str, key: str, **fields) -> None:
         return
     # D uses the original P ID. Keep request text, raw IDs and tickets out of logs.
     ref = hashlib.sha256(key.encode()).hexdigest()[:24]
-    if stage in ("P.issue", "P.release"):
+    if stage in ("P.admit", "P.wait", "P.issue", "P.release", "D.reserve", "D.ready", "D.retire", "D.resumed"):
         fields["mono_ns"] = monotonic_ns()
     logger.info("P8TRACE %s", json.dumps(dict(ref=ref, stage=stage, **fields), separators=(",", ":")))
 
@@ -255,6 +255,8 @@ class EncoderPool:
         # An asynchronous runner can enqueue the next READ before the L20
         # gather on this stream completes. Never recycle a live destination.
         for slot in slots:
+            if slot in self.remote_ids:
+                trace_handoff("D.retire", self.remote_ids[slot], slot=slot, deferred=self.storage.device.type != "cpu")
             self.remote_ids.pop(slot, None)
         if self.storage.device.type == "cpu":
             self.available.extend(slots)
@@ -346,6 +348,20 @@ class EncoderPool:
                 page, offset = divmod(length - tokens, self.block)
                 row, count = offset // ratio, tokens // ratio
             source = self.views[plane.name][slot, index]
+            # Merge only physically consecutive SWA pages. Never flatten a
+            # strided cache into a temporary or write before full validation.
+            if ratio == 1 and through is None and plane.cache.is_contiguous():
+                span = (row + count + self.block - 1) // self.block
+                if span > 1 and page + span <= len(pages):
+                    first = int(pages[page])
+                    if (
+                        first > 0
+                        and first + span <= plane.cache.shape[0]
+                        and all(int(pages[page + j]) == first + j for j in range(1, span))
+                    ):
+                        dst = plane.cache[first : first + span].flatten(0, 1)
+                        copies.append((dst[row : row + count], source[:count]))
+                        continue
             start = 0
             seen = set()
             while start < count:

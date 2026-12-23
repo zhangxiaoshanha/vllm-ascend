@@ -79,7 +79,8 @@ def _preserve_global_kv_state():
         del kv_cache_utils.NONE_HASH
 
 
-def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
+@pytest.mark.parametrize("joint", [False, True])
+def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch, joint):
     """A single P slot must limit same-step admission and progress on an idle ACK."""
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
     name = "TestFlashHandoff"
@@ -91,9 +92,18 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
     config = create_vllm_config(
         block_size=64, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role="kv_producer")
     )
-    config.additional_config.update(
-        dsv41_encoder_only_prefill=True, encoder_handoff_slots=1, encoder_handoff_wait_ms=5000
+    feedback = MagicMock()
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only.HandoffFeedback",
+        lambda *args: feedback,
     )
+    config.additional_config.update(
+        dsv41_encoder_only_prefill=True,
+        encoder_handoff_slots=1,
+        encoder_handoff_wait_ms=0 if joint else 5000,
+        encoder_handoff_coordinator="http://localhost:18700" if joint else "",
+    )
+    config.scheduler_config.async_scheduling = True
     config.cache_config.swa_bounded_replay = True
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.model_config.hf_config.compress_ratios = [1, 2]
@@ -131,9 +141,16 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
             sampling_params=SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": {"do_remote_decode": True}}),
             block_hasher=get_request_block_hasher(size, sha256, config.num_hash_lookahead_tokens),
         )
-        scheduler.add_request(req)
+        if not joint:
+            scheduler.add_request(req)
         requests[key] = req
     for key in requests:
+        if joint:
+            # Proxy sends the next request only after the previous ACK,
+            # including when Core is advancing empty scheduler steps.
+            feedback.reset_mock()
+            scheduler.add_request(requests[key])
+            feedback.register.assert_called_once()
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {key: 385}
         assert set(step.kv_connector_metadata.encoder_exports) == {key}
@@ -146,6 +163,7 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
         idle_result = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput())
         scheduler.update_from_output(idle, idle_result)
         assert not p._available and key in p._reqs_need_send
+        feedback.release.assert_not_called()
         idle = scheduler.schedule()
         assert not idle.num_scheduled_tokens
         p._sending_thread.get_and_clear_finished_requests.return_value = {key}
@@ -153,6 +171,10 @@ def test_cache_only_admission_retries_after_empty_step_ack(monkeypatch):
         p._sending_thread.get_and_clear_finished_requests.return_value = set()
         assert idle_result.kv_connector_output is None
         assert p._available == [0] and key not in scheduler.requests
+        if joint:
+            feedback.release.assert_called_once_with(key, "finished_sending")
+        else:
+            feedback.release.assert_not_called()
     assert not p._wait_since and not p._reserved
 
 

@@ -84,6 +84,8 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         self.kv_lease_duration = kv_lease_duration
         self.lease_extension = kv_lease_duration * 2 // 3
         self.finished_requests: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._expired_ids: set[str] = set()
+        self.last_expired: set[str] = set()
         self.state_lock = threading.Lock()
         # Deadline of the next pending-release sample. 0.0 makes the first
         # DEBUG evaluation report immediately; the reporter only reads this
@@ -108,6 +110,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                     unknown += 1
                     continue
                 if now >= expiry:
+                    self._expired_ids.add(request_id)
                     self._mark_finished_locked(request_id)
                     expired.append((request_id, now - expiry))
                 elif now + self.lease_extension > expiry:
@@ -139,6 +142,13 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
             try:
                 finished.add(self.finished_requests.get_nowait())
             except queue.Empty:
+                # A lease timeout also posts finished_sending. Preserve its
+                # provenance for the current drain without retaining old IDs.
+                self.last_expired.clear()
+                if finished and self._expired_ids:
+                    with self.state_lock:
+                        self.last_expired.update(self._expired_ids.intersection(finished))
+                        self._expired_ids.difference_update(self.last_expired)
                 return finished
 
     def shutdown(self) -> None:
@@ -249,6 +259,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 request_id, expiry = next(iter(requests.items()))
                 if now < expiry:
                     break
+                self._expired_ids.add(request_id)
                 self._mark_finished_locked(request_id)
                 expired.append((request_id, now - expiry))
         return expired

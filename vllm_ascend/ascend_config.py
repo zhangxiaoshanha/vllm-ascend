@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
@@ -827,6 +827,7 @@ class AscendConfig:
     dsv41_encoder_only_prefill: bool = False
     encoder_handoff_slots: int = Field(default=0, ge=0, strict=True)
     encoder_handoff_wait_ms: int = Field(default=0, ge=0, strict=True)
+    encoder_handoff_coordinator: str = Field(default="", strict=True)
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
@@ -974,6 +975,22 @@ class AscendConfig:
             raise ValueError("encoder_handoff_slots requires dsv41_encoder_only_prefill.")
         if self.encoder_handoff_wait_ms and not self.encoder_handoff_slots:
             raise ValueError("encoder_handoff_wait_ms requires positive encoder_handoff_slots.")
+        if self.encoder_handoff_coordinator:
+            url = urlsplit(self.encoder_handoff_coordinator)
+            if (
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or not url.port
+                or url.username is not None
+                or url.path not in ("", "/")
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError("encoder_handoff_coordinator requires an HTTP(S) origin with an explicit port.")
+            if not self.encoder_handoff_slots or self.encoder_handoff_wait_ms:
+                raise ValueError(
+                    "Joint admission requires positive encoder_handoff_slots and zero encoder_handoff_wait_ms."
+                )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

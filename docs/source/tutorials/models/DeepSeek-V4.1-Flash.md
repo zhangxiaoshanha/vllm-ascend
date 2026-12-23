@@ -1508,7 +1508,8 @@ that includes that change to get the optimization with the same serving flags.
     and try again at the tail, with bounded replay on a miss. Scheduling and
     queue delays can exceed the budget. This does not reserve a remote D slot.
     Check TTFT as well as reuse, since holding slots across chunks can reduce
-    throughput. Set the budget to zero to restore late allocation.
+    throughput. Set the budget to zero and leave the coordinator unset to
+    restore late allocation.
 
     For an isolated KEEP run, enable `VLLM_ASCEND_HANDOFF_TRACE` on both
     hosts, drain all transfers and run `python tools/check_encoder_handoff.py
@@ -1517,6 +1518,38 @@ that includes that change to get the optimization with the same serving flags.
     probes. X is the D external KV token delta across all ranks. A `D.no_read`
     event means the scheduler allocated zero external tokens. Disable tracing
     before timing runs.
+
+    For experimental joint admission on a **dedicated** internally balanced
+    P/D pair, run one copy of `examples/disaggregated_prefill_v1/p8_v3_proxy.py`
+    on a trusted service network. Set `encoder_handoff_coordinator` on both
+    roles to its HTTP origin with port, keep the wait budget at zero, and
+    enable slots on both roles. The proxy requires feedback from each engine
+    at `/internal/handoff`. Only configured source IPs may submit feedback.
+    Check `/arm_stats` for rank counts, capacities, actual scheduling settings
+    and readiness. Do not route other traffic directly to these engines.
+
+    ```bash
+    python examples/disaggregated_prefill_v1/p8_v3_proxy.py \
+        --host "$PROXY_IP" --port 18700 --prefill "http://$P_IP:18710" \
+        --decode "http://$D_IP:18711" --p-dp 4 --d-dp 8 --p-limit 16 --d-limit 16
+    ```
+
+    The default `joint` policy reserves one logical P export credit and one
+    D request credit before sending P a prompt. P allocates the physical slot
+    after KV allocation. Completion of a delayed send returns the P credit.
+    A prompt with no ticket returns it at P completion. D returns its request
+    credit at scheduler finish. Actual destination pages and receive buffers
+    remain under D worker control. A lease expiry or an orphan credit is an
+    abnormal release. Inspect the counters even if HTTP requests succeeded.
+    The `observe` control uses the same early allocation and DP routing
+    without limiting concurrency. Drain before switching policies.
+
+    Set the existing trace marker on the proxy as well as P and D for a
+    diagnostic round. Add `--joint` and the proxy log to the round checker
+    command above, use `--wait-ms 0`, and add `--observe` for the uncapped
+    control. Include queueing in latency measurements. The proxy supports
+    one prompt per completions or chat completions request, with optional
+    streaming. It never silently retries an ambiguous request.
 
     Sixteen slots reserve about 163 MiB per worker at block size 64 or
     205 MiB at block size 128, including alignment headroom. Start with

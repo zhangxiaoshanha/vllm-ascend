@@ -517,7 +517,10 @@ def test_split_handoff_pins_slot_and_restores_only_at_last_chunk(monkeypatch, bl
             pool.reserve("other", overflow)
             assert overflow.encoder_target is None and not pool.available
     assert pool.available == [0] and not adapter.continuations and not pool.remote_ids
-    assert resumed == [("D.resumed", "p", {"rows": total})]
+    assert len(resumed) == 2
+    assert resumed[0][:2] == ("D.restore", "p")
+    assert resumed[0][2]["split"] and resumed[0][2]["slot"] == 0 and resumed[0][2]["copies"] > 0
+    assert resumed[1] == ("D.resumed", "p", {"rows": total, "slot": 0})
     assert pool.stats["rows"] == total and pool.stats["chunks"] == 3
     assert pool.stats["split_completed"] == pool.stats["split_started"] == pool.stats["resumed"] == 1
     assert pool.planes[0].cache.count_nonzero() == 128 * 512

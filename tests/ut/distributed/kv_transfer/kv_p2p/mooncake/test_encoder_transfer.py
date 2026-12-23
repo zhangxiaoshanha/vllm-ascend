@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import ctypes
 import json
 import runpy
@@ -11,6 +12,7 @@ from queue import Queue
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 import torch
 
@@ -366,7 +368,8 @@ def test_registration_counts_extra_region():
 
 
 @pytest.mark.parametrize("block,rows", [(64, 184), (128, 248)])
-def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkeypatch, tmp_path):
+@pytest.mark.parametrize("joint", [False, True])
+def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, joint, monkeypatch, tmp_path):
     from tests.ut.models.test_deepseek_v41_encoder_handoff import batch_for, make_stage
     from vllm_ascend.models.deepseek_v41.encoder_stage import make_step, select_slots
 
@@ -386,6 +389,21 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkey
     p.side_channel_host, p.side_channel_port, p._kv_lease_duration = "p", 42, 30
     producer = EncoderPool(1, block, torch.device("cpu"))
     consumer = EncoderPool(1, block, torch.device("cpu"))
+    if joint:
+        proxy = proxy_module()
+        monkeypatch.setattr(
+            proxy.logger, "info", lambda fmt, *args: events.append(fmt % args) if "P8TRACE" in fmt else None
+        )
+        gate = proxy.Gate(dict(P=1, D=1), dict(P=1, D=1))
+        for role in ("P", "D"):
+            gate.feedback(feedback(proxy, gate, role))
+        lease = asyncio.run(gate.acquire())
+        lease.sent.update(("P", "D"))
+        p._feedback, d._feedback = Mock(), Mock()
+        p._reserved, p._wait_since, p._logged_mamba_allocation = {}, {}, True
+        p.update_state_after_alloc(
+            NS(request_id="abc", num_prompt_tokens=length, kv_transfer_params={"do_remote_decode": True}), None, 0
+        )
     output = NS(
         scheduled_new_reqs=[NS(req_id="abc", prompt_token_ids=tokens, num_computed_tokens=start)],
         num_scheduled_tokens={"abc": rows},
@@ -415,6 +433,9 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkey
     delayed, payload = p.request_finished(prompt, (blocks, [33, 34]))
     assert delayed and not p._available
     params = json.loads(json.dumps(payload))
+    if joint:
+        params = proxy.handoff(dict(kv_transfer_params=params, usage=dict(completion_tokens=0)), lease)
+        p._feedback.release.assert_not_called()
     assert params["remote_block_ids"] == [blocks[:-1], []]
     new = NS(kv_transfer_params=params, prompt_token_ids=tokens, num_prompt_tokens=length)
     external, async_load = d.get_num_new_matched_tokens(new, 0)
@@ -444,6 +465,10 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkey
     out = hidden.new_empty(batch.num_tokens_after_padding, *hidden.shape[1:])
     mix_out = mix.new_empty(batch.num_tokens_after_padding, *mix.shape[1:])
     adapter, _ = make_stage(monkeypatch, block=block)
+    if joint:
+        adapter.admitted_blocks["new"] = ()
+        adapter.keeps_rows = [False] * 4
+        assert adapter._plan(batch, consumer, replay) == ({1: 0}, [])
     adapter.step = step
     monkeypatch.setattr(adapter, "early_context", lambda *args: nullcontext())
     monkeypatch.setattr(
@@ -467,6 +492,28 @@ def test_non_aligned_prompt_from_producer_to_mixed_l20_batch(block, rows, monkey
     log.write_text("\n".join(reversed(events)))
     assert check([log], 1)
     assert not check([log], 2)
+    if joint:
+        adapter.finish()
+        p._sending_thread.get_and_clear_finished_requests.return_value = {"abc"}
+        p.update_connector_output(NS(finished_recving=set(), finished_sending=None))
+        p._feedback.release.assert_called_once_with("abc", "finished_sending")
+        d._heartbeat_thread = None
+        params["do_remote_prefill"] = False
+        new.status, new.request_id = mc.RequestStatus.FINISHED_LENGTH_CAPPED, "new"
+        d.request_finished(new, ())
+        d._feedback.release.assert_called_once_with("new", "finished")
+        gate.end(lease)
+        for role, reason in (("P", "finished_sending"), ("D", "finished")):
+            gate.feedback(feedback(proxy, gate, role, done={lease.token: reason}))
+        audit = runpy.run_path(str(Path(__file__).resolve().parents[6] / "tools/check_encoder_handoff.py"))[
+            "check_round"
+        ]
+        log.write_text("\n".join(events))
+        assert audit([log], 1, 1, external, 0, joint=True)
+        for missing in ("P.admit", "P.release", "Proxy.admit", "Proxy.return", "D.restore", "D.finish", "D.retire"):
+            log.write_text("\n".join(line for line in events if missing not in line))
+            assert not audit([log], 1, 1, external, 0, joint=True)
+        return
     # Dropped ticket, a failed READ, and READ-only cannot prove a resume.
     for name, field in [("D.ticket", "received"), ("D.read", "valid"), ("D.ready", "published")]:
         log.write_text(
@@ -499,6 +546,216 @@ def test_trace_reopens_without_restarting_or_resetting_the_pool(monkeypatch, tmp
             assert not lines[0]["received"] and not lines[1]["attached"]
         else:
             assert not lines
+
+
+def proxy_module():
+    path = Path(__file__).resolve().parents[6] / "examples/disaggregated_prefill_v1/p8_v3_proxy.py"
+    return NS(**runpy.run_path(str(path)))
+
+
+def feedback(module, gate, role, rank=0, done=None, **kwargs):
+    return module.Feedback(
+        role=role,
+        rank=rank,
+        dp=gate.sizes[role],
+        slots=16,
+        seqs=16,
+        block=64,
+        mbt=512,
+        async_scheduling=True,
+        speculative_tokens=0,
+        done=done or {},
+        active=[],
+        boot="b" * 32,
+        **kwargs,
+    )
+
+
+def test_joint_proxy_backpressure_and_independent_returns():
+    proxy = proxy_module()
+
+    async def scenario():
+        gate = proxy.Gate(dict(P=4, D=8), dict(P=16, D=16))
+        with pytest.raises(proxy.HTTPException):
+            await gate.acquire()
+        for role, size in gate.sizes.items():
+            for rank in range(size):
+                gate.feedback(feedback(proxy, gate, role, rank))
+        first = [await gate.acquire() for _ in range(64)]
+        assert gate.in_use == dict(P=[16] * 4, D=[8] * 8)
+        waiting = [asyncio.create_task(gate.acquire()) for _ in range(192)]
+        await asyncio.sleep(0)
+        assert len(gate.waiters) == 192
+        waiting[-1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting.pop()
+
+        def finish(one, role):
+            one.sent.add(role)
+            msg = feedback(proxy, gate, role, one.rank(role), {one.token: "finished"})
+            gate.feedback(msg)
+            gate.feedback(msg)  # response lost, same release replayed
+
+        for one in first:
+            finish(one, "P")
+        second = await asyncio.gather(*waiting[:64])
+        assert gate.in_use == dict(P=[16] * 4, D=[16] * 8)
+        for one in second:
+            finish(one, "P")
+        assert gate.in_use == dict(P=[0] * 4, D=[16] * 8) and len(gate.waiters) == 127
+        for one in first + second:
+            finish(one, "D")
+            gate.end(one)
+        third = await asyncio.gather(*waiting[64:128])
+        for one in third:
+            gate.end(one)
+        for one in await asyncio.gather(*waiting[128:]):
+            gate.end(one)
+        assert gate.peak == dict(P=[16] * 4, D=[16] * 8)
+        assert not gate.leases and not gate.waiters and gate.in_use == dict(P=[0] * 4, D=[0] * 8)
+        assert gate.counts["P_returned"] == gate.counts["D_returned"] == 255
+
+    asyncio.run(scenario())
+
+
+def test_joint_proxy_disconnect_and_reconcile():
+    proxy = proxy_module()
+
+    async def scenario():
+        gate = proxy.Gate(dict(P=1, D=1), dict(P=1, D=1))
+        for role in ("P", "D"):
+            gate.feedback(feedback(proxy, gate, role))
+        lease = await gate.acquire()
+        lease.sent.add("P")
+        gate.end(lease)
+        assert gate.in_use == dict(P=[1], D=[0])
+        lease.ended -= 62
+        msg = feedback(proxy, gate, "P")
+        msg.active = [lease.token]
+        gate.feedback(msg)
+        assert gate.in_use["P"] == [1]
+        msg.active = []
+        gate.feedback(msg)
+        assert not gate.leases and gate.counts["orphans"] == 1
+        msg.dp = 2
+        with pytest.raises(proxy.HTTPException):
+            gate.feedback(msg)
+
+    asyncio.run(scenario())
+
+
+def test_joint_proxy_http(monkeypatch, tmp_path):
+    proxy = proxy_module()
+    gate = proxy.Gate(dict(P=1, D=1), dict(P=1, D=1))
+    marker = tmp_path / "trace"
+    monkeypatch.setenv("VLLM_ASCEND_HANDOFF_TRACE", str(marker))
+    events = []
+    monkeypatch.setattr(
+        proxy.logger, "info", lambda fmt, *args: events.append(json.loads(args[0])) if "P8TRACE" in fmt else None
+    )
+    seen = {}
+
+    def backend(request):
+        data = json.loads(request.content)
+        params = data["kv_transfer_params"]
+        assert request.headers["X-data-parallel-rank"] == "0"
+        if request.url.host == "p":
+            assert not data["stream"] and params["cache_only"] and data["max_tokens"] == 1
+            seen["credit"] = params["handoff_credit"]
+            kv = dict(
+                do_remote_prefill=True,
+                cache_only=True,
+                remote_engine_id="p",
+                remote_host="p",
+                remote_block_ids=[[1]],
+                remote_request_id=seen["credit"],
+                remote_port=1,
+                remote_num_cached_tokens=64,
+                remote_num_prompt_tokens=65,
+                handoff_producer_dp=0,
+            )
+            return httpx.Response(200, json=dict(usage=dict(completion_tokens=0), kv_transfer_params=kv))
+        assert params["handoff_credit"] == seen["credit"] and data["max_tokens"] == 10
+        assert params["do_remote_prefill"]
+        if not data["stream"]:
+            return httpx.Response(200, json={"token_ids": [1]})
+        return httpx.Response(200, content=b'data: {"choices":[{"token_ids":[1,2]}]}\n\ndata: [DONE]\n\n')
+
+    async def scenario():
+        app = proxy.make_app(
+            gate, dict(P="http://p", D="http://d"), {"127.0.0.1"}, transport=httpx.MockTransport(backend)
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client,
+        ):
+
+            async def report(role, done):
+                msg = feedback(proxy, gate, role, done=done)
+                response = await client.post("/internal/handoff", json=msg.model_dump())
+                assert response.status_code == 200
+
+            for role in ("P", "D"):
+                await report(role, {})
+            for i in range(3):
+                if i == 1:
+                    marker.unlink()
+                else:
+                    marker.touch()
+                response = await client.post(
+                    "/v1/completions",
+                    headers={"X-P8-Timing": "1", "X-Request-Id": "foo"},
+                    json={"prompt": [1] * 65, "max_tokens": 10, "stream": bool(i), "return_token_ids": True},
+                )
+                assert response.status_code == 200
+                if i:
+                    assert '"p8_timing"' in response.text and response.text.endswith("[DONE]\n\n")
+                assert gate.in_use == dict(P=[1], D=[1])
+                await report("P", {seen["credit"]: "no_ticket"})
+                await report("D", {seen["credit"]: "finished"})
+            assert not gate.leases and gate.counts["no_ticket"] == 3
+            assert [e["stage"] for e in events] == ["Proxy.admit", "Proxy.return"] * 2
+
+    asyncio.run(scenario())
+
+
+def test_feedback_retry_idempotent():
+    with patch("threading.Thread.start"):
+        sender = mc.HandoffFeedback("http://proxy:18700", "P", 0, 1, 1, 1, {})
+    params = {"handoff_credit": "b" * 32}
+    sender.register("key", params)
+    assert not params
+    sender.release("key", "finished_sending")
+    sender.release("key", "duplicate")
+    client = Mock()
+    ack = Mock()
+    ack.json.return_value = {"ok": True}
+    client.post.side_effect = [httpx.ConnectError("offline"), ack, ack]
+    with pytest.raises(httpx.ConnectError):
+        sender._flush(client)
+    sender._flush(client)
+    sender._flush(client)
+    assert [entry.kwargs["json"]["done"] for entry in client.post.call_args_list] == [
+        {"b" * 32: "finished_sending"},
+        {"b" * 32: "finished_sending"},
+        {},
+    ]
+
+
+def test_joint_swa_restore_merges_only_contiguous_pages():
+    pool = EncoderPool(1, 64, torch.device("cpu"))
+    cache = torch.zeros(5, 64, 1, 512, dtype=torch.bfloat16)
+    pool.planes = [encoder_handoff.Plane(0, cache, "swa", 1)]
+    pool.views["swa"][0, 0].fill_(1)
+    for pages, count in [([1, 2, 3], 1), ([1, 3, 2], 3)]:
+        cache.zero_()
+        plan = pool.plan_restore(0, 513, [[0] * 6 + pages])
+        assert len(plan) == count
+        for dst, src in plan:
+            dst.copy_(src)
+        assert cache.sum().item() == 128 * 512
+        assert not cache[1, 0].any() and not cache[pages[-1], 1:].any()
+    assert pool.plan_restore(0, 513, [[0] * 6 + [1, 2, 1]]) is None
 
 
 def test_round_audit_distinguishes_capacity_from_zero_external(tmp_path):

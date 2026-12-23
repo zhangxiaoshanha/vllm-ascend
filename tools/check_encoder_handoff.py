@@ -78,7 +78,7 @@ def route(events, issued):
     """Classify one completed KEEP request. Missing evidence never implies a cache hit."""
     if "D.no_read" in events:
         event = events["D.no_read"]
-        if any(name.startswith("D.") and name != "D.no_read" for name in events):
+        if any(name.startswith("D.") and name not in ("D.no_read", "D.finish") for name in events):
             raise ValueError("conflicting D.no_read and transfer")
         if event["received"] is not issued or event["external"] != 0:
             raise ValueError("inconsistent D.no_read")
@@ -102,18 +102,19 @@ def route(events, issued):
     if (
         dispatch["parsed"] is not False
         or dispatch["attached"] is not False
-        or any(name.startswith("D.") and name not in ("D.ticket", "D.dispatch") for name in events)
+        or any(name.startswith("D.") and name not in ("D.ticket", "D.dispatch", "D.finish") for name in events)
     ):
         raise ValueError("unexpected encoder activity without ticket")
     return "global_kv_only"
 
 
-def check_round(paths, expected, tickets, external, wait_ms):
+def check_round(paths, expected, tickets, external, wait_ms, *, joint=False, observe=False):
     """Check isolated, drained KEEP rounds, including P capacity fallback and zero-read D requests."""
     requests = read_events(paths)
     counts = Counter()
     per_rank = defaultdict(Counter)
     waits, holds, issues = [], [], []
+    queue_ms, occupied, reads, validations, p_credits, d_credits = [], [], [], [], [], []
     by_decoder = defaultdict(Counter)
     for ref, events in requests.items():
         try:
@@ -125,11 +126,25 @@ def check_round(paths, expected, tickets, external, wait_ms):
             counts["issued"] += int(issued)
             rank["requests"] += 1
             admission = events.get("P.admit")
+            if issue.get("joint", False) is not joint:
+                raise ValueError("wrong coordinator configuration")
+            if (joint or wait_ms) and issue["length"] > 256 and not admission:
+                raise ValueError("missing per-request P.admit")
             if admission is not None:
-                if not wait_ms or type(admission["reserved"]) is not bool or admission["dp"] != issue["dp"]:
+                if not (wait_ms or joint) or type(admission["reserved"]) is not bool or admission["dp"] != issue["dp"]:
                     raise ValueError("invalid early admission")
+                if admission.get("waited", admission["waited_ms"] > 0) != ("P.wait" in events):
+                    raise ValueError("incomplete wait evidence")
+                if joint and (
+                    not admission["joint"] or "P.wait" in events or (not observe and not admission["reserved"])
+                ):
+                    raise ValueError("joint admission did not reserve P immediately")
                 counts["reserved" if admission["reserved"] else "unreserved"] += 1
-                if not admission["reserved"] and ("P.wait" not in events or admission["waited_ms"] < wait_ms):
+                if (
+                    not admission["reserved"]
+                    and not observe
+                    and ("P.wait" not in events or admission["waited_ms"] < wait_ms)
+                ):
                     raise ValueError("unreserved admission before wait budget expired")
             if "P.wait" in events:
                 if not admission or events["P.wait"]["budget_ms"] != wait_ms:
@@ -153,6 +168,37 @@ def check_round(paths, expected, tickets, external, wait_ms):
                 rank[reason] += 1
             result = route(events, issued)
             decoder = events.get("D.no_read") or events["D.dispatch"]
+            if joint:
+                admit, returned = events["Proxy.admit"], events["Proxy.return"]
+                for event in (admit, returned):
+                    if (event["p"], event["d"]) != (issue["dp"], decoder["dp"]):
+                        raise ValueError("unexpected DP assignment")
+                if admit["ticket"] is not issued or events["D.finish"]["dp"] != decoder["dp"]:
+                    raise ValueError("ticket mismatch or incorrect D rank")
+                p_reason, p_ms = returned["releases"]["P"]
+                d_reason, d_ms = returned["releases"]["D"]
+                if p_reason != ("finished_sending" if issued else "no_ticket") or d_reason != "finished":
+                    raise ValueError("abnormal credit return")
+                queue_ms.append(admit["queue_ms"])
+                p_credits.append(p_ms)
+                d_credits.append(d_ms)
+                if admission and admission["reserved"]:
+                    release = events["P.release"]
+                    if (
+                        admission["slot"] != release["slot"]
+                        or release["mono_ns"] < admission["mono_ns"]
+                        or release["dp"] != issue["dp"]
+                    ):
+                        raise ValueError("P slot ownership mismatch")
+                    occupied.append((release["mono_ns"] - admission["mono_ns"]) / 1e6)
+                if result == "resumed":
+                    slot = events["D.reserve"]["slot"]
+                    if events["D.read"]["source"] != events["P.release"]["slot"] or any(
+                        events["D." + stage]["slot"] != slot for stage in ("read", "restore", "resumed", "retire")
+                    ):
+                        raise ValueError("D slot ownership mismatch")
+                    reads.append(events["D.read"]["read_ms"])
+                    validations.append(events["D.read"]["validate_ms"])
             by_decoder[decoder["dp"]][result] += 1
             counts[result] += 1
             rank[result] += 1
@@ -172,6 +218,12 @@ def check_round(paths, expected, tickets, external, wait_ms):
         by_consumer_dp=by_decoder,
         wait=timing(waits),
         issue_to_release=timing(holds),
+        queue=timing(queue_ms),
+        admission_to_release=timing(occupied),
+        p_credit=timing(p_credits),
+        d_credit=timing(d_credits),
+        read=timing(reads),
+        validate=timing(validations),
         resumed_per_dispatch=counts["resumed"] / dispatches if dispatches and not issues else None,
         issues=len(issues),
         first_issues=issues[:10],
@@ -185,6 +237,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected", type=int, required=True, help="Total requests in the isolated smoke run")
     parser.add_argument("--round", action="store_true", help="Account for every request in a drained KEEP round")
+    parser.add_argument("--joint", action="store_true", help="Also require P8 V3 proxy, feedback and slot evidence")
+    parser.add_argument("--observe", action="store_true", help="Allow the uncapped V3 control to run out of slots")
     parser.add_argument("--tickets", type=int, help="Proxy ticket_received delta")
     parser.add_argument("--external", type=int, help="D external_kv_transfer token delta")
     parser.add_argument("--wait-ms", type=int, help="Expected producer encoder_handoff_wait_ms")
@@ -192,10 +246,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         counters = (args.tickets, args.external, args.wait_ms)
+        if args.observe and not args.joint:
+            parser.error("--observe requires --joint")
         if args.round:
             if any(value is None or value < 0 for value in counters):
                 parser.error("--round requires nonnegative --tickets, --external and --wait-ms")
-            raise SystemExit(0 if check_round(args.logs, args.expected, *counters) else 1)
+            raise SystemExit(
+                0 if check_round(args.logs, args.expected, *counters, joint=args.joint, observe=args.observe) else 1
+            )
+        if args.joint:
+            parser.error("--joint requires --round")
         if any(value is not None for value in counters):
             parser.error("round counters require --round")
         raise SystemExit(0 if check(args.logs, args.expected) else 1)

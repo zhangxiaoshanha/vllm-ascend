@@ -222,7 +222,9 @@ def _distributed_replay_worker(rank, init_method):
             # on every rank misses an early exit when the connector is disabled.
             patch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", None)
             connector = ActiveKVConnector.__new__(ActiveKVConnector)
-            pool = SimpleNamespace(ready={}, retire=lambda slots: None, plan_restore=lambda *args: [])
+            pool = SimpleNamespace(
+                ready={}, remote_ids={0: "p"}, retire=lambda slots: None, plan_restore=lambda *args: []
+            )
             connector.kv_connector = SimpleNamespace(connector_worker=SimpleNamespace(encoder_pool=pool))
             config.parallel_config.data_parallel_size = dist.get_world_size()
             stage = encoder_stage.EncoderStage(SimpleNamespace(_encoder_only_prefill=False), config)
